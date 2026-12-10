@@ -4215,6 +4215,7 @@ class CoastalFishingAction(CustomAction):
                                         return False
                                     aim_extra_meta = {
                                         "target_quality": target_quality,
+                                        "cast_strategy": cast_strategy.key,
                                         "ocean_side": ocean_side,
                                         "ocean_mode": adaptive_tracker.last_ocean_mode,
                                     }
@@ -5232,6 +5233,7 @@ class CoastalFishingAction(CustomAction):
                     turnarounds=turnarounds,
                     pier_bypasses=pier_bypasses,
                     target_quality=target_quality,
+                    cast_strategy=cast_strategy.key,
                     walk_s=round(walk_time, 1),
                     aim_cancels=aim_cancels,
                     cancel_reasons=dict(cancel_reasons),
