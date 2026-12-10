@@ -8,6 +8,7 @@ import { maaService } from './maaService';
 const log = loggers.task;
 
 const STOP_TIMEOUT_MS = 8000;
+const STOP_AFTER_AGENT_TIMEOUT_MS = 3000;
 const STOP_REPOST_INTERVAL_MS = 800;
 const STOP_POLL_INTERVAL_MS = 100;
 
@@ -34,11 +35,11 @@ function isInstanceNotFoundError(error: unknown): boolean {
   return message.includes('Instance not found');
 }
 
-async function waitForTaskStop(instanceId: string) {
+async function waitForTaskStop(instanceId: string, timeoutMs: number = STOP_TIMEOUT_MS) {
   const start = Date.now();
   let lastPost = start;
 
-  while (Date.now() - start < STOP_TIMEOUT_MS) {
+  while (Date.now() - start < timeoutMs) {
     try {
       const running = await maaService.isRunning(instanceId);
       if (!running) {
@@ -113,14 +114,37 @@ export async function stopInstanceTasks(instanceId: string): Promise<boolean> {
         }
       }
 
-      const stopped = await waitForTaskStop(instanceId);
+      const agentConfigs = normalizeAgentConfigs(useAppStore.getState().projectInterface?.agent);
+      const hasAgents = !!(agentConfigs && agentConfigs.length > 0);
+      let agentStopped = false;
+
+      let stopped = await waitForTaskStop(instanceId);
+      if (!stopped && hasAgents) {
+        // Agent 进程异常退出/卡死时，Tasker 可能仍在等待旧 Agent IPC 超时；
+        // 先断开 AgentClient 以解除阻塞，再做一次短轮询确认任务真正停止。
+        log.warn(`[task-stop#${instanceId}] 等待任务停止超时，尝试断开 Agent 后继续等待`);
+        agentStopped = true;
+        try {
+          await maaService.stopAgent(instanceId);
+        } catch (error) {
+          log.warn(`[task-stop#${instanceId}] 超时兜底断开 Agent 失败:`, error);
+        }
+        try {
+          await maaService.stopTask(instanceId);
+        } catch (error) {
+          if (!isInstanceNotFoundError(error)) {
+            log.warn(`[task-stop#${instanceId}] 断开 Agent 后重发停止请求失败:`, error);
+          }
+        }
+        stopped = await waitForTaskStop(instanceId, STOP_AFTER_AGENT_TIMEOUT_MS);
+      }
+
       if (!stopped) {
         log.warn(`[task-stop#${instanceId}] 等待任务停止超时，保留运行状态`);
         return false;
       }
 
-      const agentConfigs = normalizeAgentConfigs(useAppStore.getState().projectInterface?.agent);
-      if (agentConfigs && agentConfigs.length > 0) {
+      if (hasAgents && !agentStopped) {
         try {
           await maaService.stopAgent(instanceId);
         } catch (error) {

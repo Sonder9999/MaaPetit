@@ -108,9 +108,26 @@ describe('taskStopService & maaService.isRunning (Issue #207)', () => {
       expect(callTimes[i] - callTimes[i - 1]).toBeGreaterThanOrEqual(800);
     }
 
-    await vi.advanceTimersByTimeAsync(6500);
+    await vi.advanceTimersByTimeAsync(9500);
     await expect(promise).resolves.toBe(false);
     expect(consumeManualStopRequested('inst-1')).toBe(false);
+  });
+
+  it('disconnects dead/stalled agent on stop timeout so Tasker unblocks and completes stop cleanly', async () => {
+    let agentDisconnected = false;
+    vi.spyOn(maaService, 'stopTask').mockResolvedValue(undefined);
+    vi.spyOn(maaService, 'isRunning').mockImplementation(async () => !agentDisconnected);
+    const stopAgentSpy = vi.spyOn(maaService, 'stopAgent').mockImplementation(async () => {
+      agentDisconnected = true;
+    });
+
+    const promise = stopInstanceTasks('inst-1');
+    await vi.advanceTimersByTimeAsync(8500);
+    await expect(promise).resolves.toBe(true);
+
+    expect(stopAgentSpy).toHaveBeenCalledTimes(1);
+    expect(mocks.updateInstance).toHaveBeenCalledWith('inst-1', { isRunning: false });
+    expect(consumeManualStopRequested('inst-1')).toBe(true);
   });
 
   it('keeps fail-closed semantics and clears manualStopRequests when initial stopTask and isRunning both fail', async () => {
