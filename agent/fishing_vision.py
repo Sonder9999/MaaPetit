@@ -697,7 +697,9 @@ def format_harvest_summary(
 # tolerance for ~21-25 px bordered-window titlebar/DPI capture offsets).
 BITE_SEARCH_ROI = (80, 40, 1120, 620)
 TOOL_TAB_ROI = (1160, 535, 110, 95)
-ROD_ACTION_ROI = (1104, 598, 90, 114)
+# Covers both bordered windowed (x~1127..1176) and fullscreen 16:9 (x~1157..1200) idle rod
+# positions without reaching the jump icon (x>=1218) or the shifted active cast rod (x~1203..1246).
+ROD_ACTION_ROI = (1104, 598, 108, 114)
 # While aiming (holding LMB) or with the line cast in water, jump & Tab hide and
 # the same white fishing-rod action silhouette shifts +70 px to the right (x: 1133 -> 1203).
 ROD_ACTION_ACTIVE_ROI = (1176, 598, 90, 114)
@@ -716,7 +718,9 @@ ASSIST_DIM_ROD_BITE_SQ_THRESHOLD = 0.92
 TOOL_TAB_CC_THRESHOLD = 0.75
 TOOL_TAB_SQ_THRESHOLD = 0.75
 ROD_ACTION_CC_THRESHOLD = 0.62
-FULLSCREEN_ROD_SCALES = (1.0, 0.95, 0.90, 0.85)
+ROD_ACTION_SCALES = (1.0, 0.95, 0.90, 0.85)
+FULLSCREEN_ROD_SCALES = ROD_ACTION_SCALES
+WHEEL_ROD_SCALES = (1.05, 1.0, 0.95, 0.90, 0.85)
 DIM_ROD_MIN_BRIGHTNESS = 170
 DIM_ROD_CC_THRESHOLD = 0.80
 WHEEL_ROD_CC_THRESHOLD = 0.62
@@ -906,6 +910,7 @@ class FishingVision:
         self._tool_tab: np.ndarray | None = None
         self._rod_action_templates: list[np.ndarray] = []
         self._wheel_rod_mask: np.ndarray | None = None
+        self._wheel_rod_templates: list[np.ndarray] = []
         self._load_templates()
 
     def _load_bgr(self, filename: str) -> np.ndarray | None:
@@ -948,13 +953,25 @@ class FishingVision:
         self._tool_tab = self._load_bgr("tool_tab.png")
         rod_action = self._load_gray("rod_action_icon.png")
         if rod_action is not None:
-            scales = FULLSCREEN_ROD_SCALES if self._fullscreen else (1.0,)
             self._rod_action_templates = [
                 rod_action if scale == 1.0 else
                 cv2.resize(rod_action, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-                for scale in scales
+                for scale in ROD_ACTION_SCALES
             ]
-        self._wheel_rod_mask = self._load_gray("wheel_rod_icon.png")
+        wheel_rod = self._load_gray("wheel_rod_icon.png")
+        self._wheel_rod_mask = wheel_rod
+        if wheel_rod is not None:
+            self._wheel_rod_templates = [
+                wheel_rod if scale == 1.0 else
+                cv2.resize(
+                    wheel_rod,
+                    None,
+                    fx=scale,
+                    fy=scale,
+                    interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC,
+                )
+                for scale in WHEEL_ROD_SCALES
+            ]
 
     @property
     def bite_ready(self) -> bool:
@@ -1233,12 +1250,17 @@ class FishingVision:
 
     def find_wheel_rod_slot(self, frame: np.ndarray) -> tuple[int, int] | None:
         """Locate the fishing rod icon inside an open Tab radial tool wheel (1280x720)."""
-        if self._wheel_rod_mask is None:
-            return None
+        templates = self._wheel_rod_templates
+        if not templates:
+            if self._wheel_rod_mask is None:
+                return None
+            templates = [self._wheel_rod_mask]
         rx, ry, rw, rh = WHEEL_SEARCH_ROI
         crop = frame[ry : ry + rh, rx : rx + rw]
-        th, tw = self._wheel_rod_mask.shape[:2]
-        if crop.shape[0] < th or crop.shape[1] < tw:
+        if not crop.size:
+            return None
+        ch, cw = crop.shape[:2]
+        if not any(ch >= tpl.shape[0] and cw >= tpl.shape[1] for tpl in templates):
             return None
         hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
         bright_bg = (hsv[:, :, 2] >= 170).astype(np.uint8) * 255
@@ -1246,11 +1268,21 @@ class FishingVision:
         glyph_mask = ((hsv[:, :, 2] < 135) & (bright_dil > 0)).astype(np.uint8) * 255
         if int(np.count_nonzero(glyph_mask)) < 120:
             return None
-        res = cv2.matchTemplate(glyph_mask, self._wheel_rod_mask, cv2.TM_CCOEFF_NORMED)
-        _, max_val, _, max_loc = cv2.minMaxLoc(res)
-        if float(max_val) < WHEEL_ROD_CC_THRESHOLD:
+        best_val = -1.0
+        best_center: tuple[int, int] | None = None
+        for tpl in templates:
+            th, tw = tpl.shape[:2]
+            if ch < th or cw < tw:
+                continue
+            res = cv2.matchTemplate(glyph_mask, tpl, cv2.TM_CCOEFF_NORMED)
+            _, max_val, _, max_loc = cv2.minMaxLoc(res)
+            score = float(max_val)
+            if score > best_val:
+                best_val = score
+                best_center = (rx + int(max_loc[0]) + tw // 2, ry + int(max_loc[1]) + th // 2)
+        if best_center is None or best_val < WHEEL_ROD_CC_THRESHOLD:
             return None
-        return (rx + int(max_loc[0]) + tw // 2, ry + int(max_loc[1]) + th // 2)
+        return best_center
 
     @staticmethod
     def is_wheel_slot_highlighted(frame: np.ndarray, slot_xy: tuple[int, int]) -> bool:
