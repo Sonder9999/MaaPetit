@@ -1341,8 +1341,25 @@ class FishingVision:
         mask_warm_vivid = cv2.inRange(hsv, np.array([3, 185, 180], dtype=np.uint8), np.array([8, 255, 255], dtype=np.uint8))
         mask_high_aa = cv2.inRange(hsv, np.array([170, 75, 165], dtype=np.uint8), np.array([179, 255, 255], dtype=np.uint8))
         mask_pure_aa = cv2.inRange(hsv, np.array([0, 95, 180], dtype=np.uint8), np.array([2, 255, 255], dtype=np.uint8))
-        red_mask = cv2.bitwise_or(cv2.bitwise_or(mask_high_vivid, mask_pure_vivid), mask_warm_vivid)
-        red_mask = cv2.bitwise_or(red_mask, cv2.bitwise_or(mask_high_aa, mask_pure_aa))
+        raw_red_mask = cv2.bitwise_or(cv2.bitwise_or(mask_high_vivid, mask_pure_vivid), mask_warm_vivid)
+        raw_red_mask = cv2.bitwise_or(raw_red_mask, cv2.bitwise_or(mask_high_aa, mask_pure_aa))
+
+        if int(cv2.countNonZero(raw_red_mask)) < 60:
+            return None
+
+        # Continuous redness map R - max(G, B): a glowing 1D fishing line forms a sharp two-sided
+        # ridge above BOTH perpendicular flanks, whereas large solid pink/red surfaces (sunset pink
+        # beach, dusk reflections, red outfits) and smooth sand gradients have near-zero local
+        # top-hat contrast. Filtering solid 2D blobs before HoughLinesP prevents hundreds of long
+        # interior chords on sunset pink sand from starving the real fishing line out of candidates.
+        b_ch = roi[:, :, 0].astype(np.int16)
+        g_ch = roi[:, :, 1].astype(np.int16)
+        r_ch = roi[:, :, 2].astype(np.int16)
+        redness = r_ch - np.maximum(g_ch, b_ch)
+        redness_u8 = np.clip(redness + 128, 0, 255).astype(np.uint8)
+        tophat_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))
+        red_tophat = cv2.morphologyEx(redness_u8, cv2.MORPH_TOPHAT, tophat_kernel)
+        red_mask = cv2.bitwise_and(raw_red_mask, (red_tophat >= 28).astype(np.uint8) * 255)
 
         if int(cv2.countNonZero(red_mask)) < 60:
             return None
@@ -1369,20 +1386,12 @@ class FishingVision:
             reverse=True,
         )
         ignored = tuple(ignore_segments) if ignore_segments else ()
-
-        # Continuous redness map R - max(G, B): a glowing 1D fishing line forms a sharp two-sided
-        # ridge above BOTH perpendicular flanks, whereas smooth sunset sand isocontours and step
-        # edges (shorelines, bridges, lanterns) have near-zero contrast on at least one side.
-        b_ch = roi[:, :, 0].astype(np.int16)
-        g_ch = roi[:, :, 1].astype(np.int16)
-        r_ch = roi[:, :, 2].astype(np.int16)
-        redness = r_ch - np.maximum(g_ch, b_ch)
         ys: np.ndarray | None = None
         xs: np.ndarray | None = None
         checked = 0
 
         for best_len, (x1, y1, x2, y2) in candidates:
-            if best_len < 75.0 or checked >= 4:
+            if best_len < 75.0 or checked >= 12:
                 break
             global_seg = (rx + x1, ry + y1, rx + x2, ry + y2)
             if ignored and any(_segments_match_static_bg(global_seg, bg) for bg in ignored):
@@ -1958,6 +1967,7 @@ def run_reel_loop(
                 outcome = "focus_lost"
                 break
 
+            loop_start = now_fn()
             frame = capture_frame()
             if frame is None:
                 if sleep_fn(0.05) is False:
@@ -2157,15 +2167,19 @@ def run_reel_loop(
                     if not _hold(True):
                         outcome = "focus_lost"
                         break
+                    iter_s = max(0.0, now_fn() - loop_start)
                     wait_s = min(0.055, max(0.015, eff_hb_hold - held_s))
-                    if sleep_fn(wait_s) is False:
+                    adaptive_wait_s = max(0.005, wait_s - iter_s)
+                    if sleep_fn(adaptive_wait_s) is False:
                         outcome = "stopped"
                         break
                 else:
                     if not _hold(True):
                         outcome = "focus_lost"
                         break
-                    if sleep_fn(0.055) is False:
+                    iter_s = max(0.0, now_fn() - loop_start)
+                    adaptive_wait_s = max(0.005, 0.055 - iter_s)
+                    if sleep_fn(adaptive_wait_s) is False:
                         outcome = "stopped"
                         break
     finally:

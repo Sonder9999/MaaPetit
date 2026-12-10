@@ -2570,6 +2570,53 @@ class TestReelLoopOptimalStrategy(unittest.TestCase):
         cv_mod.cv2.line(sunset_real, (420, 330), (600, 450), (44, 98, 254), thickness=3, lineType=cv_mod.cv2.LINE_AA)
         self.assertIsNotNone(fv_mod.FishingVision.detect_red_line(sunset_real))
 
+        # 8. Sunset neon-pink beach filling a huge band of the ROI must NOT trigger false positives,
+        # AND must NOT starve out a real red fishing line crossing near/over the pink beach via
+        # hundreds of long interior Hough chords.
+        pink_beach = np.full((720, 1280, 3), (70, 90, 125), dtype=np.uint8)
+        pink_bgr = tuple(int(x) for x in cv_mod.cv2.cvtColor(np.uint8([[[172, 130, 215]]]), cv_mod.cv2.COLOR_HSV2BGR)[0, 0])
+        cv_mod.cv2.rectangle(pink_beach, (460, 230), (1240, 440), pink_bgr, -1)
+        self.assertIsNone(fv_mod.FishingVision.detect_red_line(pink_beach))
+
+        pink_with_line = pink_beach.copy()
+        cv_mod.cv2.line(pink_with_line, (580, 420), (840, 305), (45, 50, 255), thickness=3, lineType=cv_mod.cv2.LINE_AA)
+        self.assertIsNotNone(fv_mod.FishingVision.detect_red_line(pink_with_line))
+
+    def test_run_reel_loop_adapts_idle_sleep_for_slow_capture(self) -> None:
+        """Slow screencap latency reduces redundant idle sleep so red-line polling stays responsive."""
+        adapter = self._FakeClockAdapter()
+        sleeps: list[float] = []
+
+        def _capture() -> np.ndarray:
+            adapter.now += 0.20  # simulate 200ms slow FramePool capture
+            return np.zeros((4, 4, 3), dtype=np.uint8)
+
+        def _sleep(sec: float) -> bool:
+            sleeps.append(sec)
+            adapter.now += sec
+            return True
+
+        vision = SimpleNamespace(
+            tool_tab_ready=True,
+            is_tool_visible=lambda _f: adapter.now >= 2.00,
+            detect_red_line=lambda _f, region=None: None,
+        )
+
+        res = fv_mod.run_reel_loop(
+            adapter,
+            vision,
+            capture_frame=_capture,
+            sleep_fn=_sleep,
+            is_stopped=lambda: False,
+            now_fn=lambda: adapter.now,
+            reel_timeout=10.0,
+            hdr_guard=False,
+        )
+        self.assertEqual(res.outcome, "caught")
+        # After initial_lift_s (1.10s), polling sleeps must shrink to minimal yield (0.005s), not 0.055s.
+        self.assertIn(0.005, sleeps)
+        self.assertNotIn(0.055, sleeps)
+
     def test_run_reel_loop_suppresses_static_background_red_feature_from_white_lift(self) -> None:
         """Static background red features visible during the initial white-line lift never trigger releases,
         while a real red fishing line appearing later at a different position still pulses cleanly."""
