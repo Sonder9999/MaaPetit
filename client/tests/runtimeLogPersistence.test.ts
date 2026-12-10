@@ -125,3 +125,46 @@ it('also cancels an idle callback that was already queued', () => {
   expect(cancelIdleCallback).toHaveBeenCalledWith(7);
   expect(persistence.loadPersistedRuntimeLogs(100)).toEqual({ tab: [log] });
 });
+
+it('cancels a pending write instead of resurrecting cleared instance logs', () => {
+  persistence.persistRuntimeLogs({ tabA: [log] }, 100);
+  persistence.clearPersistedRuntimeLogs('tabA', 100);
+  vi.advanceTimersByTime(300);
+
+  expect(persistence.loadPersistedRuntimeLogs(100)).toEqual({});
+  expect(vi.getTimerCount()).toBe(0);
+});
+
+it('cancels a pending update for the sole stored instance when cleared', () => {
+  persistence.persistRuntimeLogs({ tabA: [log] }, 100);
+  persistence.flushPersistedRuntimeLogs();
+
+  const log2 = { ...log, id: 'entry-2', message: 'Second' };
+  persistence.persistRuntimeLogs({ tabA: [log, log2] }, 100);
+  persistence.clearPersistedRuntimeLogs('tabA', 100);
+  vi.advanceTimersByTime(300);
+
+  expect(persistence.loadPersistedRuntimeLogs(100)).toEqual({});
+});
+
+it('preserves pending logs for other instances when clearing one instance', () => {
+  const logB1 = { ...log, id: 'b1', message: 'B1' };
+  const logB2 = { ...log, id: 'b2', message: 'B2' };
+  persistence.persistRuntimeLogs({ tabA: [log], tabB: [logB1] }, 100);
+  persistence.flushPersistedRuntimeLogs();
+
+  persistence.persistRuntimeLogs({ tabA: [log], tabB: [logB1, logB2] }, 100);
+  persistence.clearPersistedRuntimeLogs('tabA', 100);
+  vi.advanceTimersByTime(300);
+
+  expect(persistence.loadPersistedRuntimeLogs(100)).toEqual({ tabB: [logB1, logB2] });
+});
+
+it('does not cancel a scheduled clean write when reading corrupt storage', () => {
+  contents.set(storageKey, '{broken-json');
+  persistence.persistRuntimeLogs({ tabA: [log] }, 100);
+
+  expect(persistence.loadPersistedRuntimeLogs(100)).toEqual({});
+  vi.advanceTimersByTime(300);
+  expect(persistence.loadPersistedRuntimeLogs(100)).toEqual({ tabA: [log] });
+});

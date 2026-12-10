@@ -184,6 +184,14 @@ function sanitizeRuntimeLogs(
   );
 }
 
+function removeStoredRuntimeLogs(): void {
+  try {
+    window.localStorage.removeItem(RUNTIME_LOG_STORAGE_KEY);
+  } catch {
+    // Best-effort cleanup; ignore storage removal failures for consistency.
+  }
+}
+
 export function loadPersistedRuntimeLogs(maxLogsPerInstance: number): Record<string, LogEntry[]> {
   if (!canUseLocalStorage()) return {};
 
@@ -198,19 +206,25 @@ export function loadPersistedRuntimeLogs(maxLogsPerInstance: number): Record<str
       typeof parsed.logs !== 'object' ||
       Array.isArray(parsed.logs)
     ) {
-      clearPersistedRuntimeLogs();
+      if (pendingPersistedLogsSnapshot === null) {
+        removeStoredRuntimeLogs();
+      }
       return {};
     }
 
     const sanitized = sanitizeRuntimeLogs(parsed.logs, maxLogsPerInstance, true);
     if (Object.keys(sanitized).length === 0) {
-      clearPersistedRuntimeLogs();
+      if (pendingPersistedLogsSnapshot === null) {
+        removeStoredRuntimeLogs();
+      }
       return {};
     }
 
     return sanitized;
   } catch {
-    clearPersistedRuntimeLogs();
+    if (pendingPersistedLogsSnapshot === null) {
+      removeStoredRuntimeLogs();
+    }
     return {};
   }
 }
@@ -241,30 +255,23 @@ export function clearPersistedRuntimeLogs(
   if (!instanceId) {
     clearPendingPersistedLogsWrite();
     pendingPersistedLogsSnapshot = null;
-    try {
-      window.localStorage.removeItem(RUNTIME_LOG_STORAGE_KEY);
-    } catch {
-      // Best-effort cleanup; ignore storage removal failures for consistency.
-      return;
-    }
+    removeStoredRuntimeLogs();
     return;
   }
 
-  const existing = loadPersistedRuntimeLogs(maxLogsPerInstance);
+  const effectiveLimit = pendingPersistedLogsSnapshot?.maxLogsPerInstance ?? maxLogsPerInstance;
+  const existing = pendingPersistedLogsSnapshot
+    ? sanitizeRuntimeLogs(pendingPersistedLogsSnapshot.logs, effectiveLimit)
+    : loadPersistedRuntimeLogs(maxLogsPerInstance);
   if (!(instanceId in existing)) return;
 
   const { [instanceId]: _, ...rest } = existing;
   if (Object.keys(rest).length === 0) {
-    try {
-      window.localStorage.removeItem(RUNTIME_LOG_STORAGE_KEY);
-    } catch {
-      // Best-effort cleanup; ignore storage removal failures for consistency.
-      return;
-    }
+    clearPersistedRuntimeLogs();
     return;
   }
 
-  persistRuntimeLogs(rest, maxLogsPerInstance);
+  persistRuntimeLogs(rest, effectiveLimit);
 }
 
 export function mergeRuntimeLogs(
