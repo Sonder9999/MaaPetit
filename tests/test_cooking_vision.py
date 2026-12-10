@@ -1137,7 +1137,7 @@ class TestCookingVision(unittest.TestCase):
             return clock["t"]
 
         rt_dim = _FakeAutoCookRuntime([f_purple, f_purple, f_purple, f_scrim])
-        with patch("agent.action.cooking.task_time.monotonic", side_effect=_tick):
+        with patch("action.cooking.task_time.monotonic", side_effect=_tick):
             res_dim = run_auto_cook_loop(
                 rt_dim,
                 self.vision,
