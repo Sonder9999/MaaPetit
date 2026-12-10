@@ -12,6 +12,7 @@ import subprocess
 import urllib.error
 import urllib.request
 
+from changelog_fragments import CANONICAL_HEADINGS, FRAGMENTS_DIR, collect_fragments
 from incremental import HISTORY_LIMIT, archive_files, build_updates, parse_semver_key, validate_snapshot
 from release import verify_source
 
@@ -19,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BEIJING_TZ = timezone(timedelta(hours=8))
 VERSION_RE = re.compile(r"\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?")
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+RELEASE_BRANCH_RE = re.compile(r"^refs/heads/(release/[0-9A-Za-z._/-]+)$")
 SECTION_RE = re.compile(
     r"^## \[([^\]]+)\](?:[ \t]*-[ \t]*([^\n]*))?[ \t]*\n(.*?)(?=^## \[|\Z)",
     re.MULTILINE | re.DOTALL,
@@ -211,9 +213,15 @@ def check_actions_branch() -> str:
         raise ValueError("Only manual builds may publish releases")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text(encoding="utf-8"))
     default_branch = event.get("repository", {}).get("default_branch") or "main"
-    if os.environ.get("GITHUB_REF") != f"refs/heads/{default_branch}":
-        raise ValueError("Only the default branch may publish releases")
-    return default_branch
+    ref = os.environ.get("GITHUB_REF", "")
+    if ref == f"refs/heads/{default_branch}":
+        return default_branch
+    match = RELEASE_BRANCH_RE.fullmatch(ref)
+    if match:
+        branch = match.group(1)
+        if ".." not in branch and not branch.endswith("/") and "//" not in branch:
+            return branch
+    raise ValueError("Only the default branch or release/* branches may publish releases")
 
 
 def published_releases() -> dict[str, dict]:
@@ -237,6 +245,58 @@ def latest_published_semver(published: dict[str, dict]) -> str | None:
         if SEMVER_RE.fullmatch(version)
     ]
     return max(candidates, key=lambda item: item[0])[1] if candidates else None
+
+
+def latest_published_ancestor(published: dict[str, dict], target_version: str) -> str | None:
+    target_key = parse_semver_key(target_version)
+    if target_key is None:
+        return None
+    candidates = sorted(
+        (
+            (key, version)
+            for version in published
+            if (key := parse_semver_key(version)) is not None and key < target_key
+        ),
+        key=lambda item: item[0],
+        reverse=True,
+    )
+    for _, version in candidates:
+        tag_ref = f"refs/tags/v{version}"
+        check = subprocess.run(
+            ["git", "merge-base", "--is-ancestor", tag_ref, "HEAD"],
+            cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        if check.returncode == 0:
+            return version
+    return None
+
+
+def collect_prerelease_notes(
+    sections: list[re.Match[str]],
+    target_version: str,
+    *,
+    start_index: int = 0,
+) -> tuple[list[str], str]:
+    """Roll up contiguous prerelease changelog sections (e.g. 0.2.5-beta.*) for a stable release."""
+    if SEMVER_RE.fullmatch(target_version) is None:
+        return [], ""
+    prefix = f"{target_version}-"
+    matched: list[re.Match[str]] = []
+    for section in sections[start_index:]:
+        if section.group(1).strip().startswith(prefix):
+            matched.append(section)
+        else:
+            break
+    if not matched:
+        return [], ""
+    rolled = ""
+    headers: list[str] = []
+    for section in reversed(matched):
+        headers.append(section.group(1).strip())
+        body = section.group(3)
+        if has_notes(body):
+            rolled = merge_notes(rolled, body) if rolled else merge_notes("", body)
+    return headers, rolled
 
 
 def bump_semver(base: str, rule: str) -> str:
@@ -274,12 +334,32 @@ def merge_notes(existing: str, pending: str) -> str:
                 categories[heading] = "\n".join(filter(None, (categories.get(heading, ""), content)))
         return preamble, categories
 
+    def dedupe_lines(existing_text: str, added_text: str) -> str:
+        seen: set[str] = set()
+        lines: list[str] = []
+        for chunk in (existing_text, added_text):
+            for raw_line in chunk.splitlines():
+                key = raw_line.strip()
+                if not key:
+                    continue
+                if key not in seen:
+                    seen.add(key)
+                    lines.append(raw_line.rstrip())
+        return "\n".join(lines)
+
     old_preamble, merged = split(existing)
     new_preamble, additions = split(pending)
     for heading, content in additions.items():
-        merged[heading] = "\n".join(filter(None, (merged.get(heading, ""), content)))
+        merged[heading] = dedupe_lines(merged.get(heading, ""), content)
+    ordered_headings = [
+        *[heading for heading in CANONICAL_HEADINGS if heading in merged],
+        *[heading for heading in merged if heading not in CANONICAL_HEADINGS],
+    ]
     blocks = [text for text in (old_preamble, new_preamble) if text]
-    blocks += [f"{heading}\n\n{content}" if content else heading for heading, content in merged.items()]
+    blocks += [
+        f"{heading}\n\n{merged[heading]}" if merged[heading] else heading
+        for heading in ordered_headings
+    ]
     return "\n\n".join(blocks) + "\n\n"
 
 
@@ -293,6 +373,13 @@ def replace_once(path: Path, old: str, new: str):
     path.write_bytes(updated.encode("utf-8"))
 
 
+CLIENT_CHANGE_PATHS = (
+    "client",
+    "build/update-mirrors.json",
+    "resource/data/diagnostic_images.json",
+)
+
+
 def maybe_bump_client_version(last_published: str | None):
     if not last_published:
         return
@@ -304,7 +391,7 @@ def maybe_bump_client_version(last_published: str | None):
     if verify_tag.returncode != 0:
         return
     diff = subprocess.run(
-        ["git", "diff", "--quiet", f"refs/tags/{last_tag}..HEAD", "--", "client"],
+        ["git", "diff", "--quiet", f"refs/tags/{last_tag}..HEAD", "--", *CLIENT_CHANGE_PATHS],
         cwd=ROOT,
     )
     if diff.returncode == 0:
@@ -345,7 +432,7 @@ def maybe_bump_client_version(last_published: str | None):
 
 
 def prepare_release():
-    default_branch = check_actions_branch()
+    target_branch = check_actions_branch()
     head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     input_version = os.environ.get("INPUT_VERSION", "").strip()
     if input_version and input_version not in {"patch", "minor", "major"} and not VERSION_RE.fullmatch(input_version):
@@ -370,76 +457,176 @@ def prepare_release():
     date_part = (first.group(2) or "").strip()
     body = first.group(3)
     is_unreleased = header.lower() in UNRELEASED_HEADERS
+    fragment_paths, fragment_notes = collect_fragments(ROOT)
+    has_fragments = bool(fragment_paths)
+    prepend_new_section = False
+    rolled_prereleases: list[str] = []
 
-    if is_unreleased:
-        if not has_notes(body):
-            if input_version:
-                raise ValueError("CHANGELOG.md [待发布] section has no release notes")
-            write_outputs(should_build="false", sha=head_sha, version="")
-            report("CHANGELOG.md [待发布] section is empty; skipping build.")
-            return
+    def resolve_next_version() -> str:
         base_version = last_published or interface_version
         if input_version in {"patch", "minor", "major"}:
-            target_version = bump_semver(base_version, input_version)
-        elif input_version:
-            target_version = input_version
-        elif interface_version not in published:
-            target_version = interface_version
+            return bump_semver(base_version, input_version)
+        if input_version:
+            return input_version
+        if interface_version not in published:
+            return interface_version
+        return bump_semver(base_version, "patch")
+
+    if is_unreleased:
+        combined_body = (
+            merge_notes(body, fragment_notes)
+            if has_notes(body) and has_fragments
+            else (fragment_notes if has_fragments else body)
+        )
+        if not has_notes(combined_body):
+            candidate = resolve_next_version() if input_version else ""
+            prerelease_headers, prerelease_notes = (
+                collect_prerelease_notes(sections, candidate, start_index=1) if candidate else ([], "")
+            )
+            if prerelease_headers and has_notes(prerelease_notes):
+                rolled_prereleases = prerelease_headers
+                combined_body = prerelease_notes
+                target_version = candidate
+            else:
+                if input_version:
+                    raise ValueError("CHANGELOG.md [待发布] section and changelog.d/ have no release notes")
+                write_outputs(should_build="false", sha=head_sha, version="")
+                report("CHANGELOG.md [待发布] section and changelog.d/ are empty; skipping build.")
+                return
         else:
-            target_version = bump_semver(base_version, "patch")
+            target_version = resolve_next_version()
     else:
         if not VERSION_RE.fullmatch(header):
             raise ValueError(f"Invalid top version heading in CHANGELOG.md: [{header}]")
         if header in published:
-            if input_version:
-                raise ValueError(
-                    f"v{header} is already published; add release notes under ## [待发布] in CHANGELOG.md first"
+            if has_fragments:
+                prepend_new_section = True
+                combined_body = fragment_notes
+                target_version = resolve_next_version()
+            else:
+                candidate = resolve_next_version() if input_version else ""
+                prerelease_headers, prerelease_notes = (
+                    collect_prerelease_notes(sections, candidate, start_index=0) if candidate else ([], "")
                 )
-            write_outputs(should_build="false", sha=head_sha, version="")
-            report(f"Latest changelog version v{header} is already published and there is no [待发布] section; skipping build.")
-            return
-        if not has_notes(body):
-            raise ValueError(f"CHANGELOG.md has no release notes for {header}")
-        base_version = last_published or interface_version
-        if input_version in {"patch", "minor", "major"}:
-            target_version = bump_semver(base_version, input_version)
-        elif input_version:
-            target_version = input_version
+                if prerelease_headers and has_notes(prerelease_notes):
+                    prepend_new_section = True
+                    rolled_prereleases = prerelease_headers
+                    combined_body = prerelease_notes
+                    target_version = candidate
+                else:
+                    if input_version:
+                        raise ValueError(
+                            f"v{header} is already published; add changelog fragments under {FRAGMENTS_DIR}/ "
+                            "or release notes under ## [待发布] in CHANGELOG.md first"
+                        )
+                    write_outputs(should_build="false", sha=head_sha, version="")
+                    report(
+                        f"Latest changelog version v{header} is already published and there are no pending notes "
+                        f"in {FRAGMENTS_DIR}/ or [待发布]; skipping build."
+                    )
+                    return
         else:
-            target_version = header
+            combined_body = (
+                merge_notes(body, fragment_notes)
+                if has_notes(body) and has_fragments
+                else (fragment_notes if has_fragments else body)
+            )
+            if not has_notes(combined_body):
+                raise ValueError(f"CHANGELOG.md has no release notes for {header}")
+            base_version = last_published or interface_version
+            if input_version in {"patch", "minor", "major"}:
+                target_version = bump_semver(base_version, input_version)
+            elif input_version:
+                target_version = input_version
+            else:
+                target_version = header
 
     if target_version in published:
         raise ValueError(f"Target version v{target_version} is already published")
 
+    if not rolled_prereleases:
+        prerelease_start = 0 if prepend_new_section else 1
+        prerelease_headers, prerelease_notes = collect_prerelease_notes(
+            sections, target_version, start_index=prerelease_start
+        )
+        if prerelease_headers and has_notes(prerelease_notes):
+            rolled_prereleases = prerelease_headers
+            combined_body = merge_notes(prerelease_notes, combined_body)
+
     bjt_today = datetime.now(BEIJING_TZ).strftime("%Y-%m-%d")
-    # A previous run may have finalized and pushed this version, then failed
-    # before publishing. Its section was never released, so pending notes join
-    # it instead of creating a second heading for the same version.
-    duplicates = [section for section in sections[1:] if section.group(1).strip() == target_version]
-    if duplicates and not (is_unreleased and len(duplicates) == 1 and duplicates[0] is sections[1]):
-        raise ValueError(f"CHANGELOG.md already has a section for {target_version}")
-    if duplicates:
-        unpublished = sections[1]
-        merged = (
+    if prepend_new_section:
+        duplicates = [section for section in sections if section.group(1).strip() == target_version]
+        if duplicates:
+            raise ValueError(f"CHANGELOG.md already has a section for {target_version}")
+        updated = (
             changelog_text[:first.start()]
             + f"## [{target_version}] - {bjt_today}\n\n"
-            + merge_notes(unpublished.group(3), body)
-            + changelog_text[unpublished.end():]
+            + combined_body
+            + changelog_text[first.start():]
         )
-        changelog_path.write_bytes(merged.replace("\n", changelog_newline).encode("utf-8"))
-        report(f"Merged [待发布] notes into unpublished v{target_version} section.")
+        changelog_path.write_bytes(updated.replace("\n", changelog_newline).encode("utf-8"))
+        if rolled_prereleases and fragment_paths:
+            report(
+                f"Promoted {', '.join(rolled_prereleases)} and assembled {len(fragment_paths)} fragment(s) "
+                f"from {FRAGMENTS_DIR}/ into v{target_version}."
+            )
+        elif rolled_prereleases:
+            report(f"Promoted {', '.join(rolled_prereleases)} notes into stable v{target_version}.")
+        else:
+            report(f"Assembled {len(fragment_paths)} fragment(s) from {FRAGMENTS_DIR}/ into v{target_version}.")
     else:
-        effective_date = date_part if (not is_unreleased and re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_part)) else bjt_today
-        new_heading = f"## [{target_version}] - {effective_date}"
-        line_end = changelog_text.find("\n", first.start())
-        old_heading = changelog_text[first.start():line_end]
-        if old_heading != new_heading:
-            updated_changelog = (
+        # A previous run may have finalized and pushed this version, then failed
+        # before publishing. Its section was never released, so pending notes join
+        # it instead of creating a second heading for the same version.
+        duplicates = [section for section in sections[1:] if section.group(1).strip() == target_version]
+        if duplicates and not (is_unreleased and len(duplicates) == 1 and duplicates[0] is sections[1]):
+            raise ValueError(f"CHANGELOG.md already has a section for {target_version}")
+        if duplicates:
+            unpublished = sections[1]
+            merged = (
                 changelog_text[:first.start()]
-                + new_heading
-                + changelog_text[line_end:]
-            ).replace("\n", changelog_newline)
-            changelog_path.write_bytes(updated_changelog.encode("utf-8"))
+                + f"## [{target_version}] - {bjt_today}\n\n"
+                + merge_notes(unpublished.group(3), combined_body)
+                + changelog_text[unpublished.end():]
+            )
+            changelog_path.write_bytes(merged.replace("\n", changelog_newline).encode("utf-8"))
+            report(f"Merged pending notes into unpublished v{target_version} section.")
+        elif has_fragments or rolled_prereleases:
+            effective_date = (
+                date_part
+                if (not is_unreleased and re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_part))
+                else bjt_today
+            )
+            updated = (
+                changelog_text[:first.start()]
+                + f"## [{target_version}] - {effective_date}\n\n"
+                + combined_body
+                + changelog_text[first.end():]
+            )
+            changelog_path.write_bytes(updated.replace("\n", changelog_newline).encode("utf-8"))
+            if rolled_prereleases:
+                report(f"Promoted {', '.join(rolled_prereleases)} with pending notes into v{target_version}.")
+            else:
+                report(f"Assembled {len(fragment_paths)} fragment(s) from {FRAGMENTS_DIR}/ into v{target_version}.")
+        else:
+            effective_date = (
+                date_part
+                if (not is_unreleased and re.fullmatch(r"\d{4}-\d{2}-\d{2}", date_part))
+                else bjt_today
+            )
+            new_heading = f"## [{target_version}] - {effective_date}"
+            line_end = changelog_text.find("\n", first.start())
+            old_heading = changelog_text[first.start():line_end]
+            if old_heading != new_heading:
+                updated_changelog = (
+                    changelog_text[:first.start()]
+                    + new_heading
+                    + changelog_text[line_end:]
+                ).replace("\n", changelog_newline)
+                changelog_path.write_bytes(updated_changelog.encode("utf-8"))
+
+    for path in fragment_paths:
+        path.unlink()
 
     if interface_version != target_version:
         replace_once(
@@ -448,24 +635,29 @@ def prepare_release():
             f'  "version": "{target_version}",\n',
         )
 
-    maybe_bump_client_version(last_published)
+    client_baseline = latest_published_ancestor(published, target_version) or last_published
+    maybe_bump_client_version(client_baseline)
     verify_source()
     release_notes(target_version, f"v{target_version}", head_sha)
 
+    stage_paths = [
+        *RELEASE_FILES,
+        *([FRAGMENTS_DIR] if (ROOT / FRAGMENTS_DIR).exists() or fragment_paths else []),
+    ]
     status = subprocess.check_output(
-        ["git", "status", "--porcelain", "--", *RELEASE_FILES], cwd=ROOT, text=True,
+        ["git", "status", "--porcelain", "--", *stage_paths], cwd=ROOT, text=True,
     ).strip()
     if status:
-        subprocess.run(["git", "add", "--", *RELEASE_FILES], cwd=ROOT, check=True)
+        subprocess.run(["git", "add", "-A", "--", *stage_paths], cwd=ROOT, check=True)
         subprocess.run(["git", "config", "user.name", "github-actions[bot]"], cwd=ROOT, check=True)
         subprocess.run(
             ["git", "config", "user.email", "41898282+github-actions[bot]@users.noreply.github.com"],
             cwd=ROOT, check=True,
         )
         subprocess.run(["git", "commit", "-m", f"chore(release): v{target_version}"], cwd=ROOT, check=True)
-        subprocess.run(["git", "push", "origin", f"HEAD:refs/heads/{default_branch}"], cwd=ROOT, check=True)
+        subprocess.run(["git", "push", "origin", f"HEAD:refs/heads/{target_branch}"], cwd=ROOT, check=True)
         head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-        report(f"Finalized and pushed release commit for v{target_version} ({head_sha[:7]}).")
+        report(f"Finalized and pushed release commit for v{target_version} ({head_sha[:7]}) on {target_branch}.")
     else:
         report(f"Using existing release commit for v{target_version} ({head_sha[:7]}).")
 

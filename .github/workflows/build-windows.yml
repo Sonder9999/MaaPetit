@@ -19,7 +19,7 @@ jobs:
   prepare:
     if: >-
       github.event_name == 'workflow_dispatch' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/main')
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -86,7 +86,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: .build/client-cache
-          key: client-prebuilt-v1-${{ runner.os }}-${{ hashFiles('client/**', '.node-version', 'rust-toolchain.toml') }}
+          key: client-prebuilt-v2-${{ runner.os }}-${{ hashFiles('client/**', '.node-version', 'rust-toolchain.toml', 'build/update-mirrors.json', 'resource/data/diagnostic_images.json') }}
       - name: Verify prebuilt desktop client cache
         id: verify-client-cache
         shell: pwsh
@@ -176,7 +176,7 @@ jobs:
     if: >-
       needs.prepare.outputs.should_build == 'true' &&
       github.event_name == 'workflow_dispatch' &&
-      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/main')
+      (github.ref == format('refs/heads/{0}', github.event.repository.default_branch) || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
