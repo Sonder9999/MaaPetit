@@ -1568,22 +1568,28 @@ class FishingVision:
         # configs; under Unity URP ACES Filmic + sunset grading, bright emissive danger red shifts
         # up to H=5..8 (V~250) while non-danger orange struggle states sit at H=13..20.
         # Tier 1 (vivid red, day/sunset/night):
-        # - High hue [166, 179]: cool/water-blended red; excludes purple Bazaar tiles (H<=162)
-        #   and dull dark wet shoreline sand borders (S<=95, V<=135).
+        # - High hue [166, 179]: cool/water-blended red; excludes dull dark wet shoreline sand
+        #   borders (S<=95, V<=135).
         # - Pure red [0, 2]: matches linear/sRGB and gamma-blended red core.
         # - Warm red [3, 8]: high saturation & brightness catches sunset ACES-skewed danger red
         #   while the two-sided continuous redness-ridge check rejects sunset sand gradients.
         # Tier 2 (bright AA pure red): catches thin 1.5-2px anti-aliased red lines over sunlit teal
         # water, white caustics, and surf foam where saturation dips to 75..110 while brightness stays high.
+        # Tier 3 (cool water-blended crimson/magenta): thin danger red lines alpha-blended over
+        # cyan-blue ocean water (especially at 720p low graphics without bloom, peak crimson at
+        # 1080p high, or cyan night/aurora water) retain blue from the water while depressing green,
+        # shifting hue into [146, 165]. Requiring S>=85, V>=165, and R-G>=50 keeps muted purple
+        # Bazaar bridge edges (H~155, S~78, V~160, R-G=49) strictly excluded.
         mask_high_vivid = cv2.inRange(hsv, np.array([166, 110, 140], dtype=np.uint8), np.array([179, 255, 255], dtype=np.uint8))
         mask_pure_vivid = cv2.inRange(hsv, np.array([0, 130, 150], dtype=np.uint8), np.array([2, 255, 255], dtype=np.uint8))
         mask_warm_vivid = cv2.inRange(hsv, np.array([3, 185, 180], dtype=np.uint8), np.array([8, 255, 255], dtype=np.uint8))
         mask_high_aa = cv2.inRange(hsv, np.array([170, 75, 165], dtype=np.uint8), np.array([179, 255, 255], dtype=np.uint8))
         mask_pure_aa = cv2.inRange(hsv, np.array([0, 95, 180], dtype=np.uint8), np.array([2, 255, 255], dtype=np.uint8))
-        raw_red_mask = cv2.bitwise_or(cv2.bitwise_or(mask_high_vivid, mask_pure_vivid), mask_warm_vivid)
-        raw_red_mask = cv2.bitwise_or(raw_red_mask, cv2.bitwise_or(mask_high_aa, mask_pure_aa))
+        mask_cool_hsv = cv2.inRange(hsv, np.array([146, 85, 165], dtype=np.uint8), np.array([165, 255, 255], dtype=np.uint8))
+        raw_core_mask = cv2.bitwise_or(cv2.bitwise_or(mask_high_vivid, mask_pure_vivid), mask_warm_vivid)
+        raw_core_mask = cv2.bitwise_or(raw_core_mask, cv2.bitwise_or(mask_high_aa, mask_pure_aa))
 
-        if int(cv2.countNonZero(raw_red_mask)) < 60:
+        if int(cv2.countNonZero(cv2.bitwise_or(raw_core_mask, mask_cool_hsv))) < 60:
             return None
 
         # Continuous redness map R - max(G, B): a glowing 1D fishing line forms a sharp two-sided
@@ -1594,6 +1600,11 @@ class FishingVision:
         b_ch = roi[:, :, 0].astype(np.int16)
         g_ch = roi[:, :, 1].astype(np.int16)
         r_ch = roi[:, :, 2].astype(np.int16)
+        mask_cool_crimson = cv2.bitwise_and(mask_cool_hsv, ((r_ch - g_ch) >= 50).astype(np.uint8) * 255)
+        raw_red_mask = cv2.bitwise_or(raw_core_mask, mask_cool_crimson)
+        if int(cv2.countNonZero(raw_red_mask)) < 60:
+            return None
+
         redness = r_ch - np.maximum(g_ch, b_ch)
         redness_u8 = np.clip(redness + 128, 0, 255).astype(np.uint8)
         tophat_kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11))

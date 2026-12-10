@@ -2645,6 +2645,22 @@ class TestReelLoopOptimalStrategy(unittest.TestCase):
         cv_mod.cv2.line(pink_with_line, (580, 420), (840, 305), (45, 50, 255), thickness=3, lineType=cv_mod.cv2.LINE_AA)
         self.assertIsNotNone(fv_mod.FishingVision.detect_red_line(pink_with_line))
 
+        # 9. Thin red fishing lines blended over bright cyan-blue ocean water (720p low graphics
+        # without bloom: H~150..157, S~98..134, V~180..198; and 1080p high peak crimson: H~163,
+        # S~165, V~230) must be detected, while solid vivid magenta props remain rejected.
+        for h_val, s_val, v_val in ((151, 102, 182), (156, 130, 196), (163, 165, 230)):
+            cyan_water = np.full((720, 1280, 3), (180, 135, 25), dtype=np.uint8)
+            cool_bgr = tuple(
+                int(x) for x in cv_mod.cv2.cvtColor(np.uint8([[[h_val, s_val, v_val]]]), cv_mod.cv2.COLOR_HSV2BGR)[0, 0]
+            )
+            cv_mod.cv2.line(cyan_water, (460, 220), (740, 390), cool_bgr, thickness=2, lineType=cv_mod.cv2.LINE_AA)
+            self.assertIsNotNone(fv_mod.FishingVision.detect_red_line(cyan_water))
+
+        solid_magenta = np.full((720, 1280, 3), (180, 135, 25), dtype=np.uint8)
+        mag_bgr = tuple(int(x) for x in cv_mod.cv2.cvtColor(np.uint8([[[155, 140, 210]]]), cv_mod.cv2.COLOR_HSV2BGR)[0, 0])
+        cv_mod.cv2.rectangle(solid_magenta, (520, 240), (760, 400), mag_bgr, -1)
+        self.assertIsNone(fv_mod.FishingVision.detect_red_line(solid_magenta))
+
     def test_run_reel_loop_adapts_idle_sleep_for_slow_capture(self) -> None:
         """Slow screencap latency reduces redundant idle sleep so red-line polling stays responsive."""
         adapter = self._FakeClockAdapter()
