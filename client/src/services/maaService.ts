@@ -511,8 +511,10 @@ export const maaService = {
    */
   async isRunning(instanceId: string): Promise<boolean> {
     if (!isTauri()) {
-      const state = await this.getInstanceState(instanceId);
-      return state?.isRunning ?? false;
+      const states = await apiGet<{
+        instances?: Record<string, { is_running?: boolean }>;
+      }>('/maa/state');
+      return Boolean(states.instances?.[instanceId]?.is_running);
     }
     const running = await invoke<boolean>('maa_is_running', { instanceId });
     return running;
