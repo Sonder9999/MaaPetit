@@ -149,6 +149,7 @@
     "tasks/CloseGame.json",
     "tasks/Daily.json",
     "tasks/Exploration.json",
+    "tasks/Navigation.json",
     "tasks/Presets.json"
   ],
   "task": []

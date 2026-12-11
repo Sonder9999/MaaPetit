@@ -309,5 +309,13 @@
   "option.Fishing_CustomStopLimits.input.target_catches.description": "只计本次任务成功钓到的鱼；空竿、断线不计数，关闭鱼名统计也能正常计数。",
   "option.Fishing_CustomStopLimits.input.max_duration_minutes.label": "最长执行时长（分钟）",
   "option.Fishing_CustomStopLimits.input.max_duration_minutes.description": "从本条钓鱼任务开始执行时计时；巡逻、找鱼、等咬钩都算，排队与失焦自动暂停的时间不算。",
-  "option.Fishing_CustomStopLimits.input.positive_int.pattern_msg": "请输入大于 0 的正整数（留空表示不限制此项）。"
+  "option.Fishing_CustomStopLimits.input.positive_int.pattern_msg": "请输入大于 0 的正整数（留空表示不限制此项）。",
+  "task.map_player_locate.label": "大地图角色定位测试",
+  "task.map_player_locate.description": "底层大地图角色定位与闭环自动平移测试：自动打开 M 大地图，通过铭牌锚定、橙色方向箭头与离屏白箭头将角色拉回并居中至视野中央，日志输出归一化坐标与朝向。",
+  "option.MapLocate_TargetName.label": "目标角色名称（可选）",
+  "option.MapLocate_TargetName.description": "单人游玩留空即可自动定位；多人联机同屏出现多个玩家铭牌时，可填写角色名启用局部裁剪 OCR 消歧。",
+  "option.MapLocate_TargetName.input.target_name.label": "角色名",
+  "option.MapLocate_TargetName.input.target_name.description": "留空表示不启用名称过滤，直接定位视野内主角色。",
+  "option.MapLocate_CloseOnFinish.label": "定位后关闭大地图",
+  "option.MapLocate_CloseOnFinish.description": "关闭（默认）时保留大地图画面，方便直观核对角色是否已居中；开启后定位结束自动按 M 退出大地图。"
 }

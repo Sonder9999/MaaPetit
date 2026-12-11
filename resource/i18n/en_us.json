@@ -309,5 +309,13 @@
   "option.Fishing_CustomStopLimits.input.target_catches.description": "Counts only fish successfully caught in this task; empty casts and line snaps are excluded, and counting still works with fish-name logging disabled.",
   "option.Fishing_CustomStopLimits.input.max_duration_minutes.label": "Max Duration (Minutes)",
   "option.Fishing_CustomStopLimits.input.max_duration_minutes.description": "Timed from when this fishing task starts executing; patrolling, fish search, and bite waiting count, while queue waiting and focus-loss pauses do not.",
-  "option.Fishing_CustomStopLimits.input.positive_int.pattern_msg": "Enter a positive integer greater than 0 (leave blank to disable this limit)."
+  "option.Fishing_CustomStopLimits.input.positive_int.pattern_msg": "Enter a positive integer greater than 0 (leave blank to disable this limit).",
+  "task.map_player_locate.label": "Map Player Locator Test",
+  "task.map_player_locate.description": "Standalone test for the low-level M-map player locator and closed-loop auto-panning: opens the M-map, tracks nameplate-anchored orange arrows and off-screen white arrows to center the player, and logs normalized coordinates and heading.",
+  "option.MapLocate_TargetName.label": "Target Player Name (Optional)",
+  "option.MapLocate_TargetName.description": "Leave blank for solo play. In multiplayer with multiple nameplates on screen, enter a player name to enable crop-only OCR disambiguation.",
+  "option.MapLocate_TargetName.input.target_name.label": "Player Name",
+  "option.MapLocate_TargetName.input.target_name.description": "Leave empty to skip name filtering and locate the primary player automatically.",
+  "option.MapLocate_CloseOnFinish.label": "Close Map on Finish",
+  "option.MapLocate_CloseOnFinish.description": "When off (default), keeps the M-map open so you can visually verify centering; when on, presses M to close the map after locating."
 }
