@@ -29,6 +29,7 @@ pub mod download;
 pub mod file_ops;
 pub mod fishing_overlay;
 pub mod fishing_stats;
+pub mod pickup_stats;
 mod library_diagnostics;
 pub mod maa_agent;
 pub mod maa_core;

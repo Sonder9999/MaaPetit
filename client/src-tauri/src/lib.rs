@@ -331,6 +331,8 @@ pub fn run() {
             commands::redeem_codes::set_redeem_code_status,
             commands::fishing_stats::get_fishing_stats,
             commands::fishing_stats::clear_fishing_stats,
+            commands::pickup_stats::get_pickup_stats,
+            commands::pickup_stats::clear_pickup_stats,
             commands::fishing_overlay::sync_fishing_overlay,
             commands::fishing_overlay::get_fishing_overlay_config,
             commands::fishing_overlay::fishing_overlay_set_size,

@@ -63,6 +63,13 @@ import {
 } from '@/utils/fishingProfit';
 import { ConfirmDialog } from './ConfirmDialog';
 import { FishingProfitCard } from './FishingProfitCard';
+import {
+  buildPickupStatsApiPath,
+  buildPickupStatsExportFilename,
+  hasPickupRecords,
+  PickupStatsPanel,
+  type PickupStatsResponse,
+} from './PickupStatsPanel';
 import { Segmented } from './ui/FeaturePage';
 
 const MODE_ORDER: readonly FishingMode[] = ['coastal', 'bazaar_bridge', 'spot', 'assist'];
@@ -85,14 +92,21 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const assistRunning = useExplorationStore((state) => state.enabled && state.status === 'running');
   const liveActive = anyTaskRunning || assistRunning;
 
-  const [activeTab, setActiveTab] = useState<'daily' | 'overview'>('daily');
+  const [activeTab, setActiveTab] = useState<'daily' | 'overview' | 'pickup'>('daily');
   const [monthKey, setMonthKey] = useState<string>(() => todayKey.slice(0, 7));
   const [selectedDay, setSelectedDay] = useState<string>(todayKey);
-  const [pendingClearTarget, setPendingClearTarget] = useState<FishingClearTarget | null>(null);
+  const [pickupSelectedDay, setPickupSelectedDay] = useState<string>(todayKey);
+  const [pendingClearTarget, setPendingClearTarget] = useState<
+    (FishingClearTarget & { scope: 'fishing' | 'pickup' }) | null
+  >(null);
   const [data, setData] = useState<FishingStatsResponse | null>(null);
+  const [pickupData, setPickupData] = useState<PickupStatsResponse | null>(null);
+  const [pickupLoading, setPickupLoading] = useState(true);
+  const [pickupError, setPickupError] = useState('');
   const [selectedAccountKey, setSelectedAccountKey] = useState<string | null>(null);
   const selectedAccountKeyRef = useRef<string | null>(null);
   const requestSeqRef = useRef(0);
+  const pickupRequestSeqRef = useRef(0);
   const [loading, setLoading] = useState(true);
   const [clearing, setClearing] = useState(false);
   const [error, setError] = useState('');
@@ -123,7 +137,50 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
       : await apiGet<FishingStatsResponse>(buildFishingStatsApiPath('/fishing-stats', accountKey));
   }, []);
 
+  const fetchPickupStatsByKey = useCallback(async (accountKey: string | null) => {
+    return isTauri()
+      ? await invoke<PickupStatsResponse>('get_pickup_stats', { accountKey })
+      : await apiGet<PickupStatsResponse>(buildPickupStatsApiPath('/pickup-stats', accountKey));
+  }, []);
+
   const foregroundLoadSeqRef = useRef(0);
+  const pickupForegroundLoadSeqRef = useRef(0);
+
+  const loadPickupStats = useCallback(
+    async (silent = false, targetAccountKey?: string | null) => {
+      const seq = ++pickupRequestSeqRef.current;
+      const fgSeq = silent ? pickupForegroundLoadSeqRef.current : ++pickupForegroundLoadSeqRef.current;
+      if (!silent) setPickupLoading(true);
+      try {
+        const requestedKey =
+          targetAccountKey !== undefined ? targetAccountKey : selectedAccountKeyRef.current;
+        let res = await fetchPickupStatsByKey(requestedKey);
+        if (seq !== pickupRequestSeqRef.current) return;
+        const preferredKey = resolvePreferredAccountKey(
+          res.accounts ?? [],
+          requestedKey,
+          res.selected_key,
+        );
+        if (preferredKey !== res.selected_key) {
+          res = await fetchPickupStatsByKey(preferredKey);
+          if (seq !== pickupRequestSeqRef.current) return;
+        }
+        setPickupData(res);
+        setPickupError('');
+      } catch (err) {
+        if (seq !== pickupRequestSeqRef.current) return;
+        setPickupError(String(err));
+      } finally {
+        if (
+          seq === pickupRequestSeqRef.current ||
+          (!silent && fgSeq === pickupForegroundLoadSeqRef.current)
+        ) {
+          setPickupLoading(false);
+        }
+      }
+    },
+    [fetchPickupStatsByKey],
+  );
 
   const loadStats = useCallback(
     async (silent = false, targetAccountKey?: string | null) => {
@@ -166,9 +223,41 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
       selectedAccountKeyRef.current = nextKey;
       setSelectedAccountKey(nextKey);
       void loadStats(false, nextKey);
+      void loadPickupStats(false, nextKey);
     },
-    [loadStats],
+    [loadPickupStats, loadStats],
   );
+
+  const handleClearPickup = useCallback(async (target: FishingClearTarget) => {
+    const seq = ++pickupRequestSeqRef.current;
+    setClearing(true);
+    try {
+      const res = isTauri()
+        ? await invoke<PickupStatsResponse>('clear_pickup_stats', {
+            accountKey: target.key,
+          })
+        : await apiPost<PickupStatsResponse>(
+            buildPickupStatsApiPath('/pickup-stats/clear', target.key),
+            {},
+          );
+      if (seq === pickupRequestSeqRef.current) {
+        setPickupData(res);
+        setPickupError('');
+      }
+      toast.success(
+        target.label && target.isScoped
+          ? t('pickupStats.clearSuccessScoped', { label: target.label })
+          : t('pickupStats.clearSuccess'),
+      );
+    } catch (err) {
+      toast.error(t('pickupStats.clearFailed', { error: String(err) }));
+    } finally {
+      if (seq === pickupRequestSeqRef.current) {
+        setPickupLoading(false);
+      }
+      setClearing(false);
+    }
+  }, [t]);
 
   const handleClear = useCallback(async (target: FishingClearTarget) => {
     const seq = ++requestSeqRef.current;
@@ -205,32 +294,45 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     void loadStats();
+    void loadPickupStats();
     if (!isTauri()) return;
     let disposed = false;
-    let dispose: (() => void) | undefined;
+    let disposeFishing: (() => void) | undefined;
+    let disposePickup: (() => void) | undefined;
     void listen('fishing-stats-changed', () => {
       if (!disposed) void loadStats(true);
     }).then((fn) => {
       if (disposed) {
         fn();
       } else {
-        dispose = fn;
+        disposeFishing = fn;
+      }
+    });
+    void listen('pickup-stats-changed', () => {
+      if (!disposed) void loadPickupStats(true);
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        disposePickup = fn;
       }
     });
     return () => {
       disposed = true;
-      dispose?.();
+      disposeFishing?.();
+      disposePickup?.();
     };
-  }, [loadStats]);
+  }, [loadPickupStats, loadStats]);
 
-  // 钓鱼任务或常驻辅助运行中时每 5 秒轻量刷新一次，实时展示最新渔获
+  // 钓鱼任务或常驻辅助运行中时每 5 秒轻量刷新一次，实时展示最新渔获与拾取记录
   useEffect(() => {
     if (!liveActive) return;
     const timer = window.setInterval(() => {
       void loadStats(true);
+      void loadPickupStats(true);
     }, 5000);
     return () => window.clearInterval(timer);
-  }, [liveActive, loadStats]);
+  }, [liveActive, loadPickupStats, loadStats]);
 
   const totals = data?.stats?.totals;
   const totalCatches = totals?.total_catches ?? 0;
@@ -389,9 +491,14 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
   const availableDayKeys = useMemo(() => Object.keys(data?.stats?.days ?? {}).sort(), [data?.stats?.days]);
   const latestRecordedDay = availableDayKeys[availableDayKeys.length - 1];
   const hasAnyStats = availableDayKeys.length > 0 || totalCatches > 0 || totalSessions > 0;
+  const hasAnyPickupStats = useMemo(() => hasPickupRecords(pickupData?.stats), [pickupData?.stats]);
   const clearTarget = useMemo(
     () => resolveClearAccountTarget(data, activeAccountKey),
     [activeAccountKey, data],
+  );
+  const pickupClearTarget = useMemo(
+    () => resolveClearAccountTarget(pickupData, activeAccountKey),
+    [activeAccountKey, pickupData],
   );
 
   const shiftMonth = (base: string, delta: number) => {
@@ -404,6 +511,19 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
     return `${y} 年 ${m} 月`;
   };
   const handleExportJson = () => {
+    if (activeTab === 'pickup') {
+      if (!pickupData?.stats || !pickupClearTarget) return;
+      const blob = new Blob([JSON.stringify(pickupData.stats, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = buildPickupStatsExportFilename(pickupClearTarget.key, todayKey);
+      a.click();
+      URL.revokeObjectURL(url);
+      return;
+    }
     if (!data?.stats || !clearTarget) return;
     const blob = new Blob([JSON.stringify(data.stats, null, 2)], {
       type: 'application/json;charset=utf-8',
@@ -416,9 +536,30 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
     URL.revokeObjectURL(url);
   };
   const openClearDialog = () => {
+    if (activeTab === 'pickup') {
+      if (!pickupClearTarget) return;
+      setPendingClearTarget({ ...pickupClearTarget, scope: 'pickup' });
+      return;
+    }
     if (!clearTarget) return;
-    setPendingClearTarget(clearTarget);
+    setPendingClearTarget({ ...clearTarget, scope: 'fishing' });
   };
+  const handleRefreshActive = () => {
+    if (activeTab === 'pickup') {
+      void loadPickupStats();
+    } else {
+      void loadStats();
+    }
+  };
+  const isActiveTabLoading = activeTab === 'pickup' ? pickupLoading : loading;
+  const canExportActive =
+    activeTab === 'pickup'
+      ? !pickupLoading && hasAnyPickupStats && !!pickupClearTarget
+      : !loading && availableDayKeys.length > 0 && !!clearTarget;
+  const canClearActive =
+    activeTab === 'pickup'
+      ? !clearing && !pickupLoading && hasAnyPickupStats && !!pickupClearTarget
+      : !clearing && !loading && availableDayKeys.length > 0 && !!clearTarget;
   const goToFlows = () => {
     if (shell) shell.navigateRootPage('main');
     else onClose();
@@ -463,6 +604,15 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
               >
                 累计总览
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === 'pickup'}
+                onClick={() => setActiveTab('pickup')}
+                className={clsx('mp-rail-tab', activeTab === 'pickup' && 'active')}
+              >
+                {t('pickupStats.tabLabel')}
+              </button>
             </div>
           </div>
 
@@ -503,13 +653,13 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
             <div className="inline-flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                onClick={() => void loadStats()}
-                disabled={loading}
+                onClick={handleRefreshActive}
+                disabled={isActiveTabLoading}
                 aria-label={t('redesign.mobile.refreshStats', '刷新统计')}
                 title={t('redesign.mobile.refreshStats', '刷新统计')}
                 className="w-9 h-9 rounded-[8px] border border-border-strong bg-bg-elevated text-text-secondary hover:bg-bg-hover hover:text-text-primary inline-flex items-center justify-center shrink-0 shadow-[var(--mp-shadow-ctrl)] transition-colors disabled:opacity-50"
               >
-                <RefreshCw className={clsx('w-4 h-4', loading && 'animate-spin')} />
+                <RefreshCw className={clsx('w-4 h-4', isActiveTabLoading && 'animate-spin')} />
               </button>
               <button
                 type="button"
@@ -570,31 +720,33 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                     </button>
                   )}
                   <span className="w-px h-4 bg-border-strong mx-0.5" aria-hidden="true" />
-                  <button
-                    type="button"
-                    onClick={handleExportJson}
-                    disabled={loading || !availableDayKeys.length || !clearTarget}
-                    title="导出本地钓鱼统计 JSON"
-                    className="mp-btn mp-btn-sm"
-                  >
-                    <Download className="h-3.5 w-3.5" />
-                    <span>导出</span>
-                  </button>
                 </>
+              )}
+              {(activeTab === 'daily' || activeTab === 'pickup') && (
+                <button
+                  type="button"
+                  onClick={handleExportJson}
+                  disabled={!canExportActive}
+                  title={activeTab === 'pickup' ? t('pickupStats.exportTooltip') : '导出本地钓鱼统计 JSON'}
+                  className="mp-btn mp-btn-sm"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>导出</span>
+                </button>
               )}
               <button
                 type="button"
-                onClick={() => void loadStats()}
-                disabled={loading}
+                onClick={handleRefreshActive}
+                disabled={isActiveTabLoading}
                 className="mp-btn mp-btn-sm"
               >
-                <RefreshCw className={clsx('h-3.5 w-3.5', loading && 'animate-spin')} />
+                <RefreshCw className={clsx('h-3.5 w-3.5', isActiveTabLoading && 'animate-spin')} />
                 <span>刷新</span>
               </button>
               <button
                 type="button"
                 onClick={openClearDialog}
-                disabled={clearing || loading || !availableDayKeys.length || !clearTarget}
+                disabled={!canClearActive}
                 className="mp-btn mp-btn-sm mp-btn-ghost text-error"
               >
                 清空统计
@@ -704,10 +856,10 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
           title={t('redesign.mobile.statsActions', '统计操作')}
         >
           <div className="divide-y divide-border py-1">
-            {activeTab === 'daily' && (
+            {(activeTab === 'daily' || activeTab === 'pickup') && (
               <button
                 type="button"
-                disabled={loading || !availableDayKeys.length || !clearTarget}
+                disabled={!canExportActive}
                 onClick={() => {
                   setMobileMoreOpen(false);
                   handleExportJson();
@@ -715,12 +867,14 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
                 className="w-full h-11 px-4 flex items-center gap-3 text-[13px] font-medium text-text-primary hover:bg-bg-hover disabled:opacity-45 text-left"
               >
                 <Download className="w-4 h-4 text-text-secondary shrink-0" />
-                <span>导出本地钓鱼统计 JSON</span>
+                <span>
+                  {activeTab === 'pickup' ? t('pickupStats.exportTooltip') : '导出本地钓鱼统计 JSON'}
+                </span>
               </button>
             )}
             <button
               type="button"
-              disabled={clearing || loading || !availableDayKeys.length || !clearTarget}
+              disabled={!canClearActive}
               onClick={() => {
                 setMobileMoreOpen(false);
                 openClearDialog();
@@ -756,6 +910,18 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
             canOpenAssist={tauriRuntime}
             profitSettings={profitSettings}
             onChangeProfitSettings={handleChangeProfitSettings}
+          />
+        ) : activeTab === 'pickup' ? (
+          <PickupStatsPanel
+            key={`pickup-${activeAccountKey}`}
+            data={pickupData}
+            loading={pickupLoading}
+            error={pickupError}
+            todayKey={todayKey}
+            selectedDay={pickupSelectedDay}
+            onSelectedDayChange={setPickupSelectedDay}
+            onNavigateAssist={goToAssist}
+            canOpenAssist={tauriRuntime}
           />
         ) : (
           <div className="w-full flex flex-col gap-4 shrink-0 lg:flex-1 lg:min-h-0">
@@ -1068,11 +1234,19 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
 
       <ConfirmDialog
         open={pendingClearTarget !== null}
-        title="清空本地钓鱼统计"
+        title={
+          pendingClearTarget?.scope === 'pickup'
+            ? t('pickupStats.clearDialogTitle')
+            : '清空本地钓鱼统计'
+        }
         message={
-          pendingClearTarget?.isScoped && pendingClearTarget.label
-            ? `确定要清空「${pendingClearTarget.label}」的本地钓鱼统计记录吗？不会影响其他账号的记录，此操作无法撤销，建议先点击「导出」备份。`
-            : '确定要清空所有本地钓鱼统计记录吗？此操作无法撤销，建议先点击「导出」备份。'
+          pendingClearTarget?.scope === 'pickup'
+            ? pendingClearTarget.isScoped && pendingClearTarget.label
+              ? t('pickupStats.clearDialogScoped', { label: pendingClearTarget.label })
+              : t('pickupStats.clearDialogAll')
+            : pendingClearTarget?.isScoped && pendingClearTarget.label
+              ? `确定要清空「${pendingClearTarget.label}」的本地钓鱼统计记录吗？不会影响其他账号的记录，此操作无法撤销，建议先点击「导出」备份。`
+              : '确定要清空所有本地钓鱼统计记录吗？此操作无法撤销，建议先点击「导出」备份。'
         }
         confirmText="确认清空"
         cancelText="取消"
@@ -1081,7 +1255,11 @@ export function TaskStatsPage({ onClose }: { onClose: () => void }) {
           const target = pendingClearTarget;
           setPendingClearTarget(null);
           if (target) {
-            void handleClear(target);
+            if (target.scope === 'pickup') {
+              void handleClearPickup(target);
+            } else {
+              void handleClear(target);
+            }
           }
         }}
         onCancel={() => setPendingClearTarget(null)}

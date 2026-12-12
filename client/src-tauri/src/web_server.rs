@@ -899,6 +899,8 @@ pub async fn start_web_server(
         .route("/redeem-codes/status", post(handle_set_redeem_code_status))
         .route("/fishing-stats", get(handle_get_fishing_stats))
         .route("/fishing-stats/clear", post(handle_clear_fishing_stats))
+        .route("/pickup-stats", get(handle_get_pickup_stats))
+        .route("/pickup-stats/clear", post(handle_clear_pickup_stats))
         .route(
             "/config",
             get(handle_get_config)
@@ -2097,6 +2099,25 @@ async fn handle_clear_fishing_stats(
     Query(query): Query<FishingStatsQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     crate::commands::fishing_stats::clear_fishing_stats(state.app_handle, query.account_key)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+async fn handle_get_pickup_stats(
+    Query(query): Query<FishingStatsQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    crate::commands::pickup_stats::get_pickup_stats(query.account_key)
+        .await
+        .map(Json)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+}
+
+async fn handle_clear_pickup_stats(
+    State(state): State<WebState>,
+    Query(query): Query<FishingStatsQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    crate::commands::pickup_stats::clear_pickup_stats(state.app_handle, query.account_key)
         .await
         .map(Json)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))

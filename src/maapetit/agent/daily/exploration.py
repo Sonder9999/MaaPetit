@@ -1022,6 +1022,8 @@ class Exploration(Runtime):
     DIALOGUE_BURST_GRACE = 0.35
     PICKUP_INTERVAL = 0.20
     PICKUP_COOLDOWN = 0.24
+    COLLECTIBLE_TRACKER_INTERVAL = 0.20
+    COLLECTIBLE_SOURCE_WINDOW = 6.0
     FISHING_INTERVAL = 0.10
     FISHING_COOLDOWN = 0.80
     AUTO_EAT_INTERVAL = 0.60
@@ -1546,6 +1548,12 @@ class Exploration(Runtime):
         mode = str(params.get("mode", "tap")).strip().lower()
         return mode if mode in self.PICKUP_MODES else "tap"
 
+    def _pickup_record_names_enabled(self) -> bool:
+        if not hasattr(self.context, "get_node_data"):
+            return True
+        params = node_action_params(self.context, "MaaPetit_Assist_PickupFilter")
+        return bool(params.get("record_names", True))
+
     def _trigger_pickup(
         self,
         adapter: ForegroundInput,
@@ -1901,11 +1909,37 @@ class Exploration(Runtime):
         if encyclopedia_on:
             intervals["encyclopedia"] = self.ENCYCLOPEDIA_INTERVAL
             cooldowns["encyclopedia"] = self.ENCYCLOPEDIA_COOLDOWN
+        record_pickup_names = (
+            any((pickup_on, auto_catch_on, auto_bug_on))
+            and self._pickup_record_names_enabled()
+        )
+        collectible_detector = None
+        collectible_tracker = None
+        pickup_name_recognizer = None
+        pickup_stats_recorder = None
+        if record_pickup_names:
+            from maapetit.agent.collectible_tracker import (
+                AsyncPickupNameRecognizer,
+                CollectibleOcrTracker,
+                CollectiblePopupDetector,
+            )
+            from maapetit.agent.pickup_stats import PickupStatsRecorder
+
+            collectible_detector = CollectiblePopupDetector
+            collectible_tracker = CollectibleOcrTracker(runtime=self)
+            pickup_name_recognizer = AsyncPickupNameRecognizer(runtime=self)
+            pickup_stats_recorder = PickupStatsRecorder()
+            intervals["collectible"] = self.COLLECTIBLE_TRACKER_INTERVAL
+            cooldowns["collectible"] = 0.0
         schedule = PeriodicSchedule(intervals, cooldowns, now=now)
 
         advances = 0
         choice_blocks = 0
         pickups = 0
+        pickup_items_recorded = 0
+        last_acquire_source = "other"
+        last_acquire_at = 0.0
+        pickup_uid_probed = False
         reels = 0
         assist_session_reels = 0
         assist_bg_reels = 0
@@ -1952,7 +1986,8 @@ class Exploration(Runtime):
             choice_cache.reset()
 
         def _loop() -> bool:
-            nonlocal advances, choice_blocks, pickups, reels, eats, jumps, sprints, catches, bugs, rhythm_runs, cooking_clicks, crafting_clicks
+            nonlocal advances, choice_blocks, pickups, pickup_items_recorded, reels, eats, jumps, sprints, catches, bugs, rhythm_runs, cooking_clicks, crafting_clicks
+            nonlocal last_acquire_source, last_acquire_at, pickup_uid_probed
             nonlocal assist_session_reels, assist_bg_reels, assist_fishing_timeouts, assist_fishing_tracker
             nonlocal footprints_claims, encyclopedia_claims
             nonlocal eat_stall_streak, eat_pending_verify, eat_started_from_zero, eat_retry_armed
@@ -2033,6 +2068,8 @@ class Exploration(Runtime):
                     schedule.intervals["footprints"] = self.FOOTPRINTS_INTERVAL if foreground else 1.00
                 if encyclopedia_on:
                     schedule.intervals["encyclopedia"] = self.ENCYCLOPEDIA_INTERVAL if foreground else 1.00
+                if record_pickup_names:
+                    schedule.intervals["collectible"] = self.COLLECTIBLE_TRACKER_INTERVAL if foreground else 1.00
 
                 due = schedule.due(now, coalesce_window=self.COALESCE_WINDOW)
                 if "auto_sprint" in due and (not foreground or not has_unmodified_key_down(sprint_movement_keys)):
@@ -2624,6 +2661,31 @@ class Exploration(Runtime):
                             )
                     schedule.checked("fishing", wall_time.monotonic(), acted=fishing_acted)
 
+                def _record_acquired_item(
+                    item_name: str,
+                    item_qty: int,
+                    item_source: str,
+                    probe_frame: Frame | None = None,
+                ) -> None:
+                    nonlocal pickup_items_recorded, pickup_uid_probed
+                    if pickup_stats_recorder is None:
+                        return
+                    if pickup_stats_recorder.account_key == "default":
+                        if assist_fishing_tracker is not None and assist_fishing_tracker.account_key != "default":
+                            pickup_stats_recorder.bind_account_key(assist_fishing_tracker.account_key)
+                        elif not pickup_uid_probed and probe_frame is not None:
+                            pickup_uid_probed = True
+                            try:
+                                from maapetit.agent.fishing_stats import detect_account_key
+
+                                detected_key = detect_account_key(self, frame=probe_frame)
+                                if detected_key is not None:
+                                    pickup_stats_recorder.bind_account_key(detected_key)
+                            except Exception:
+                                pass
+                    if pickup_stats_recorder.record(item_name, qty=item_qty, source=item_source):
+                        pickup_items_recorded += max(1, int(item_qty))
+
                 if "pickup" in due:
                     pickup_acted = False
                     # Guard: 3D interact (`F`) requires foreground, never during or right after a dialogue bubble.
@@ -2639,6 +2701,17 @@ class Exploration(Runtime):
                                 pickup_acted = self._trigger_pickup(adapter, True, mode=pickup_mode)
                                 if pickup_acted:
                                     pickups += 1
+                                    last_acquire_source = "pickup"
+                                    last_acquire_at = now_p
+                                    if pickup_name_recognizer is not None:
+                                        pickup_name_recognizer.try_record_hit(
+                                            frame,
+                                            hit_kind=p_hit.kind,
+                                            hit_label=p_hit.label,
+                                            on_recognized=lambda name, qty, f=frame: _record_acquired_item(
+                                                name, qty, "pickup", probe_frame=f
+                                            ),
+                                        )
                                     if pickups == 1 or pickups % 20 == 0:
                                         self.log(
                                             f"自动拾取已触发 {pickups} 次（{p_hit.label} / {p_hit.kind}）。",
@@ -2692,6 +2765,8 @@ class Exploration(Runtime):
                             catch_acted = adapter.click_mouse(0, seconds=0.05)
                             if catch_acted:
                                 catches += 1
+                                last_acquire_source = "catch"
+                                last_acquire_at = now_c
                                 if catches == 1 or catches % 15 == 0:
                                     self.log(
                                         f"自动赶海已触发 {catches} 次（提示={c_hit.icon_score:.2f}）。",
@@ -2717,12 +2792,45 @@ class Exploration(Runtime):
                             bug_acted = adapter.click_mouse(0, seconds=0.05)
                             if bug_acted:
                                 bugs += 1
+                                last_acquire_source = "bug"
+                                last_acquire_at = now_b
                                 if bugs == 1 or bugs % 15 == 0:
                                     self.log(
                                         f"自动捕虫已触发 {bugs} 次（提示={b_hit.icon_score:.2f}）。",
                                         detail=True,
                                     )
                     schedule.checked("auto_bug", wall_time.monotonic(), acted=bug_acted)
+
+                if (
+                    "collectible" in due
+                    and collectible_detector is not None
+                    and collectible_tracker is not None
+                ):
+                    now_col = wall_time.monotonic()
+                    if frame is not None and adapter.foreground() and not self.stopped:
+                        popup = collectible_detector.detect(
+                            frame,
+                            vertical_scale=self.capture_vertical_scale,
+                        )
+                        col_source = (
+                            last_acquire_source
+                            if (now_col - last_acquire_at) <= self.COLLECTIBLE_SOURCE_WINDOW
+                            else "other"
+                        )
+                        collectible_tracker.observe_non_blocking(
+                            frame,
+                            popup,
+                            int(now_col * 1000),
+                            source=col_source,
+                            vertical_scale=self.capture_vertical_scale,
+                            on_collected=lambda entry, f=frame: _record_acquired_item(
+                                entry.name,
+                                entry.qty,
+                                entry.source,
+                                probe_frame=f,
+                            ),
+                        )
+                    schedule.checked("collectible", wall_time.monotonic(), acted=False)
 
                 if "cooking" in due and cook_ctrl is not None:
                     cook_acted = False
@@ -3058,6 +3166,16 @@ class Exploration(Runtime):
         except TaskStopped:
             return True
         finally:
+            if collectible_tracker is not None:
+                try:
+                    collectible_tracker.close()
+                except Exception:
+                    pass
+            if pickup_name_recognizer is not None:
+                try:
+                    pickup_name_recognizer.close()
+                except Exception:
+                    pass
             if assist_fishing_tracker is not None:
                 try:
                     assist_fishing_tracker.finish(

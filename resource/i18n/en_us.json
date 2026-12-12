@@ -280,6 +280,8 @@
   "option.AssistPickupAllowSnowball.description": "Automatically picks up snowballs when [F] Pick Up Snowball appears in snowy areas. Off by default so snowballs do not fill your bag or interrupt movement.",
   "option.AssistPickupAllowOpen.label": "Open Chests ([F] Open)",
   "option.AssistPickupAllowOpen.description": "Automatically presses Interact on exact [F] Open prompts (such as Starsea Voyage island chests) without matching compound prompts like Open Fridge. Off by default so walking past interactive indoor furniture does not trigger unexpectedly.",
+  "option.AssistPickupRecordNames.label": "Record Picked-Up & Acquired Item Names",
+  "option.AssistPickupRecordNames.description": "Asynchronously recognizes item names and quantities from interact prompts and left-side acquisition popups during auto-pickup, clamming, and bug catching, saving daily per-account totals to Task Stats without blocking the assist loop.",
   "option.AssistPickupBlacklist.label": "Auto-Pickup Exclusion Keywords (Blacklist)",
   "option.AssistPickupBlacklist.description": "Optional; skips pickup when the prompt contains any listed keyword (comma- or space-separated; overrides all sub-toggles and whitelist).",
   "option.AssistPickupWhitelist.label": "Auto-Pickup Extra Trigger Keywords (Whitelist)",

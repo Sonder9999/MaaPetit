@@ -280,6 +280,8 @@
   "option.AssistPickupAllowSnowball.description": "开启后，雪地跑图弹出「[F] 拾取雪球」时自动拾取；默认关闭，防止路边雪球塞满背包或打断移动。",
   "option.AssistPickupAllowOpen.label": "宝箱打开（[F] 打开）",
   "option.AssistPickupAllowOpen.description": "开启后，跑图靠近星海旅行岛屿宝箱等弹出精确「[F] 打开」提示的目标时自动按交互键；不会误匹配「打开冰箱」等复合提示，默认关闭以防经过室内互动家具时顺手触发。",
+  "option.AssistPickupRecordNames.label": "记录拾取与获得物品名称",
+  "option.AssistPickupRecordNames.description": "开启后，常驻拾取、赶海与捕虫期间异步识别交互提示与左侧获得物弹窗中的物品名称和数量，并按日、按账号统计至「任务统计 - 拾取与采集」，不阻塞主循环。",
   "option.AssistPickupBlacklist.label": "自动拾取排除关键词（黑名单）",
   "option.AssistPickupBlacklist.description": "可选；交互提示包含任一关键词时不触发拾取（支持逗号、顿号或空格分隔，优先级最高，可覆盖已开启的子开关与白名单）。",
   "option.AssistPickupWhitelist.label": "自动拾取补充触发词（白名单）",

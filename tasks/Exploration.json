@@ -5,6 +5,7 @@
     "AssistPickupAllowHarvest",
     "AssistPickupAllowSnowball",
     "AssistPickupAllowOpen",
+    "AssistPickupRecordNames",
     "AssistPickupWhitelist",
     "AssistPickupBlacklist"
   ],
@@ -19,6 +20,7 @@
         "AssistPickupAllowHarvest",
         "AssistPickupAllowSnowball",
         "AssistPickupAllowOpen",
+        "AssistPickupRecordNames",
         "AssistPickupWhitelist",
         "AssistPickupBlacklist"
       ],
@@ -181,6 +183,36 @@
             "MaaPetit_Assist_PickupFilter": {
               "custom_action_param": {
                 "allow_open": false
+              }
+            }
+          }
+        }
+      ]
+    },
+    "AssistPickupRecordNames": {
+      "type": "switch",
+      "label": "$option.AssistPickupRecordNames.label",
+      "description": "$option.AssistPickupRecordNames.description",
+      "default_case": "Yes",
+      "cases": [
+        {
+          "name": "Yes",
+          "label": "$option.common.on_recommended",
+          "pipeline_override": {
+            "MaaPetit_Assist_PickupFilter": {
+              "custom_action_param": {
+                "record_names": true
+              }
+            }
+          }
+        },
+        {
+          "name": "No",
+          "label": "$option.common.off",
+          "pipeline_override": {
+            "MaaPetit_Assist_PickupFilter": {
+              "custom_action_param": {
+                "record_names": false
               }
             }
           }
