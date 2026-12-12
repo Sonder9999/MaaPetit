@@ -37,9 +37,26 @@ import numpy as np
 from maapetit.agent.img_types import Frame
 from maapetit.agent.daily.runtime import RESOURCE
 from maapetit.agent.game_view import REFERENCE_SIZE, scale_vertical_roi
+from maapetit.agent.rhythm_audio_capture import (
+    AudioCaptureMode,
+    ProcessLoopbackAudioCapture,
+    resolve_pid_from_hwnd,
+)
+from maapetit.agent.rhythm_audio_fusion import (
+    AudioCueDetectorProtocol,
+    AudioRoundBuffer,
+    RhythmAudioVisionFuser,
+)
 
 if TYPE_CHECKING:
     from maapetit.agent.navigation.controller import ForegroundInput
+
+
+class _AudioCaptureProtocol(Protocol):
+    @property
+    def active_mode(self) -> AudioCaptureMode: ...
+    def start(self, *, timeout: float = 5.0) -> AudioCaptureMode: ...
+    def stop(self, *, join_timeout: float = 2.0) -> None: ...
 
 
 class _WaitJob(Protocol):
@@ -136,6 +153,9 @@ class RhythmSessionResult:
     notes_played: int
     avg_bar_sec: float
     outcome: str  # "completed" | "stopped" | "window_lost"
+    audio_mode: str = "vision"
+    audio_rounds: int = 0
+    vision_fallback_rounds: int = 0
 
 
 def _load_rgba_template(path: Path) -> tuple[Frame, Frame] | None:
@@ -636,6 +656,15 @@ def _precision_wait(
             pass
 
 
+def _coerce_audio_mode(mode: AudioCaptureMode | str) -> AudioCaptureMode:
+    if isinstance(mode, AudioCaptureMode):
+        return mode
+    try:
+        return AudioCaptureMode(str(mode).strip().lower())
+    except ValueError:
+        return AudioCaptureMode.VISION_ONLY
+
+
 def run_rhythm_session(
     adapter: ForegroundInput,
     controller: _RhythmController,
@@ -649,6 +678,12 @@ def run_rhythm_session(
     initial_frame: Frame | None = None,
     initial_ts: float | None = None,
     replay_bias: float = DEFAULT_REPLAY_BIAS,
+    audio_replay_bias: float = 0.0,
+    audio_mode: AudioCaptureMode | str = AudioCaptureMode.VISION_ONLY,
+    audio_capture: _AudioCaptureProtocol | None = None,
+    audio_buffer: AudioRoundBuffer | None = None,
+    audio_cue_detector: AudioCueDetectorProtocol | None = None,
+    audio_fuser: RhythmAudioVisionFuser | None = None,
     log_fn: Callable[[str], None] | None = None,
 ) -> RhythmSessionResult:
     """Run one complete rhythm-challenge session until the song ends or user stops."""
@@ -664,10 +699,49 @@ def run_rhythm_session(
     crop_history: deque[tuple[float, Frame]] = deque(maxlen=24)
     pending_notes: list[RhythmNote] = []
     next_note_idx = 0
+    round_replay_bias = replay_bias
 
     rounds = 0
     notes_played = 0
     bar_durations: list[float] = []
+
+    requested_audio_mode = _coerce_audio_mode(audio_mode)
+    fuser = audio_fuser or RhythmAudioVisionFuser()
+    round_buffer = audio_buffer
+    capture_instance: _AudioCaptureProtocol | None = audio_capture
+    owns_capture = False
+
+    if capture_instance is None and requested_audio_mode != AudioCaptureMode.VISION_ONLY:
+        if round_buffer is None:
+            round_buffer = AudioRoundBuffer(cue_detector=audio_cue_detector)
+        raw_hwnd = getattr(adapter, "hwnd", None)
+        target_pid = resolve_pid_from_hwnd(raw_hwnd if isinstance(raw_hwnd, int) else None)
+        capture_instance = ProcessLoopbackAudioCapture(
+            requested_mode=requested_audio_mode,
+            target_pid=target_pid,
+            on_frame=round_buffer.push_frame,
+            log_fn=log_fn,
+            now_fn=now_fn,
+        )
+        owns_capture = True
+    elif capture_instance is not None and round_buffer is None and audio_cue_detector is not None:
+        round_buffer = AudioRoundBuffer(cue_detector=audio_cue_detector)
+
+    active_audio_mode = AudioCaptureMode.VISION_ONLY
+    if capture_instance is not None:
+        active_audio_mode = capture_instance.start()
+    audio_active = active_audio_mode != AudioCaptureMode.VISION_ONLY and round_buffer is not None
+
+    def _build_result(outcome: str) -> RhythmSessionResult:
+        return RhythmSessionResult(
+            rounds=rounds,
+            notes_played=notes_played,
+            avg_bar_sec=(sum(bar_durations) / len(bar_durations)) if bar_durations else 0.0,
+            outcome=outcome,
+            audio_mode=active_audio_mode.value,
+            audio_rounds=fuser.audio_rounds,
+            vision_fallback_rounds=fuser.vision_fallback_rounds,
+        )
 
     def _record_host(frame: Frame, ts: float) -> None:
         crop = vision.extract_host_crop(frame)
@@ -718,164 +792,185 @@ def run_rhythm_session(
     LISTEN_MIN_STEP_SEC = 0.015
     PLAY_IDLE_STEP_SEC = 0.025
 
-    while not is_stopped():
-        if not adapter.window_alive():
-            return RhythmSessionResult(
-                rounds=rounds,
-                notes_played=notes_played,
-                avg_bar_sec=(sum(bar_durations) / len(bar_durations)) if bar_durations else 0.0,
-                outcome="window_lost",
-            )
+    try:
+        while not is_stopped():
+            if not adapter.window_alive():
+                return _build_result("window_lost")
 
-        # In PLAY phase, prioritize exact beat execution and lock out blocking screencaps
-        # whenever a scheduled note is approaching (within PLAY_CAPTURE_LOCKOUT_SEC).
-        if phase == "PLAY" and next_note_idx < len(pending_notes):
-            note = pending_notes[next_note_idx]
-            target_t = t_play + note.offset + replay_bias
-            rem = target_t - now_fn()
-            if rem <= 0.002:
-                if _tap_key(note.key):
-                    notes_played += 1
-                next_note_idx += 1
-                continue
-            if rem <= PLAY_CAPTURE_LOCKOUT_SEC:
-                if not _precision_wait(
-                    target_t,
-                    now_fn=now_fn,
-                    sleep_fn=sleep_fn,
-                    is_stopped=is_stopped,
-                    real_clock=real_clock,
-                ):
+            # In PLAY phase, prioritize exact beat execution and lock out blocking screencaps
+            # whenever a scheduled note is approaching (within PLAY_CAPTURE_LOCKOUT_SEC).
+            if phase == "PLAY" and next_note_idx < len(pending_notes):
+                note = pending_notes[next_note_idx]
+                target_t = t_play + note.offset + round_replay_bias
+                rem = target_t - now_fn()
+                if rem <= 0.002:
+                    if _tap_key(note.key):
+                        notes_played += 1
+                    next_note_idx += 1
+                    continue
+                if rem <= PLAY_CAPTURE_LOCKOUT_SEC:
+                    if not _precision_wait(
+                        target_t,
+                        now_fn=now_fn,
+                        sleep_fn=sleep_fn,
+                        is_stopped=is_stopped,
+                        real_clock=real_clock,
+                    ):
+                        break
+                    if _tap_key(note.key):
+                        notes_played += 1
+                    next_note_idx += 1
+                    continue
+                # Even when >95ms away, if we are still well before the bar could possibly end,
+                # wait straight toward the note instead of burning screencap IPC overhead.
+                est_bar = bar_durations[-1] if bar_durations else 2.0
+                if (now_fn() - t_play) < max(MIN_BAR_SWITCH_SEC, est_bar - 0.35):
+                    wake_t = min(target_t, t_play + max(MIN_BAR_SWITCH_SEC, est_bar - 0.35))
+                    if not _precision_wait(
+                        wake_t,
+                        now_fn=now_fn,
+                        sleep_fn=sleep_fn,
+                        is_stopped=is_stopped,
+                        real_clock=real_clock,
+                    ):
+                        break
+                    continue
+
+            loop_start = now_fn()
+            frame = capture_frame()
+            cap_done = now_fn()
+            # Use capture midpoint on real clocks to halve FramePool capture-return timestamp lag.
+            ts = (loop_start + cap_done) * 0.5 if real_clock else cap_done
+            if frame is None:
+                if not sleep_fn(0.02):
                     break
-                if _tap_key(note.key):
-                    notes_played += 1
-                next_note_idx += 1
-                continue
-            # Even when >95ms away, if we are still well before the bar could possibly end,
-            # wait straight toward the note instead of burning screencap IPC overhead.
-            est_bar = bar_durations[-1] if bar_durations else 2.0
-            if (now_fn() - t_play) < max(MIN_BAR_SWITCH_SEC, est_bar - 0.35):
-                wake_t = min(target_t, t_play + max(MIN_BAR_SWITCH_SEC, est_bar - 0.35))
-                if not _precision_wait(
-                    wake_t,
-                    now_fn=now_fn,
-                    sleep_fn=sleep_fn,
-                    is_stopped=is_stopped,
-                    real_clock=real_clock,
-                ):
-                    break
                 continue
 
-        loop_start = now_fn()
-        frame = capture_frame()
-        cap_done = now_fn()
-        # Use capture midpoint on real clocks to halve FramePool capture-return timestamp lag.
-        ts = (loop_start + cap_done) * 0.5 if real_clock else cap_done
-        if frame is None:
-            if not sleep_fn(0.02):
-                break
-            continue
-
-        # Fast frame-0 banner check (catches the very first frame of LISTEN/PLAY even during scale-in).
-        fast_phase = vision.detect_banner_fast(frame)
-        if fast_phase is not None:
-            last_verified_banner_at = ts
-            if fast_phase != phase and (ts - phase_entered_at) >= MIN_BAR_SWITCH_SEC:
-                if fast_phase == "LISTEN":
-                    phase = "LISTEN"
-                    t_listen = ts
-                    phase_entered_at = ts
-                    listen_samples.clear()
-                    crop_history.clear()
-                    pending_notes = []
-                    next_note_idx = 0
-                elif fast_phase == "PLAY":
-                    prev_phase = phase
-                    phase = "PLAY"
-                    t_play = ts
-                    phase_entered_at = ts
-                    if prev_phase == "LISTEN" and t_listen > 0.0:
-                        bar_dur = ts - t_listen
-                        if 0.8 <= bar_dur <= 6.0:
-                            bar_durations.append(bar_dur)
-                        sample_count = len(listen_samples)
-                        eff_fps = (sample_count / bar_dur) if bar_dur > 0.1 else 0.0
-                        pending_notes = parse_listen_notes(listen_samples, t_listen, t_play)
-                        next_note_idx = 0
-                        rounds += 1
-                        if log_fn is not None:
-                            seq = "".join(n.key for n in pending_notes) or "(无)"
-                            offs = ",".join(
-                                f"{n.key}@{n.offset:.2f}{'r' if n.kind == 'RETRIG' else ''}"
-                                for n in pending_notes
-                            )
-                            detail_suffix = f" [{offs}]" if offs else ""
-                            log_fn(
-                                f"节奏挑战第 {rounds} 轮：识别到 {seq}"
-                                f"（小节 {bar_dur:.2f}s，{eff_fps:.0f}fps{detail_suffix}）。"
-                            )
-                    else:
+            # Fast frame-0 banner check (catches the very first frame of LISTEN/PLAY even during scale-in).
+            fast_phase = vision.detect_banner_fast(frame)
+            if fast_phase is not None:
+                last_verified_banner_at = ts
+                if fast_phase != phase and (ts - phase_entered_at) >= MIN_BAR_SWITCH_SEC:
+                    if fast_phase == "LISTEN":
+                        phase = "LISTEN"
+                        t_listen = ts
+                        phase_entered_at = ts
+                        listen_samples.clear()
+                        crop_history.clear()
                         pending_notes = []
                         next_note_idx = 0
-                    listen_samples.clear()
-                    crop_history.clear()
-        else:
-            if (ts - last_verified_banner_at) >= NO_BANNER_EXIT_SEC:
-                return RhythmSessionResult(
-                    rounds=rounds,
-                    notes_played=notes_played,
-                    avg_bar_sec=(sum(bar_durations) / len(bar_durations)) if bar_durations else 0.0,
-                    outcome="completed",
-                )
+                    elif fast_phase == "PLAY":
+                        prev_phase = phase
+                        phase = "PLAY"
+                        t_play = ts
+                        phase_entered_at = ts
+                        if prev_phase == "LISTEN" and t_listen > 0.0:
+                            bar_dur = ts - t_listen
+                            if 0.8 <= bar_dur <= 6.0:
+                                bar_durations.append(bar_dur)
+                            sample_count = len(listen_samples)
+                            eff_fps = (sample_count / bar_dur) if bar_dur > 0.1 else 0.0
+                            vision_notes = parse_listen_notes(listen_samples, t_listen, t_play)
+                            if audio_active and round_buffer is not None:
+                                cues, health = round_buffer.snapshot_bar(
+                                    t_listen,
+                                    t_play,
+                                    max_stall_sec=fuser.config.max_stall_sec,
+                                )
+                                decision = fuser.fuse_round(
+                                    t_listen=t_listen,
+                                    t_play=t_play,
+                                    vision_notes=vision_notes,
+                                    audio_active=True,
+                                    audio_cues=cues,
+                                    audio_health=health,
+                                )
+                                pending_notes = [
+                                    RhythmNote(offset=n.offset, key=n.key, kind=n.kind)
+                                    for n in decision.notes
+                                ]
+                                round_replay_bias = (
+                                    audio_replay_bias if decision.source == "audio" else replay_bias
+                                )
+                                source_tag = (
+                                    f"音频 conf={decision.audio_confidence:.2f}"
+                                    if decision.source == "audio"
+                                    else f"视觉兜底({decision.reason})"
+                                )
+                            else:
+                                pending_notes = vision_notes
+                                round_replay_bias = replay_bias
+                                source_tag = "视觉"
+                            next_note_idx = 0
+                            rounds += 1
+                            if log_fn is not None:
+                                seq = "".join(n.key for n in pending_notes) or "(无)"
+                                offs = ",".join(
+                                    f"{n.key}@{n.offset:.2f}"
+                                    f"{'r' if n.kind == 'RETRIG' else ('a' if n.kind == 'AUDIO' else '')}"
+                                    for n in pending_notes
+                                )
+                                detail_suffix = f" [{offs}]" if offs else ""
+                                log_fn(
+                                    f"节奏挑战第 {rounds} 轮：识别到 {seq}"
+                                    f"（{source_tag}，小节 {bar_dur:.2f}s，{eff_fps:.0f}fps{detail_suffix}）。"
+                                )
+                        else:
+                            pending_notes = []
+                            next_note_idx = 0
+                            round_replay_bias = replay_bias
+                        listen_samples.clear()
+                        crop_history.clear()
+            else:
+                if (ts - last_verified_banner_at) >= NO_BANNER_EXIT_SEC:
+                    return _build_result("completed")
 
-        # CRITICAL: keep recording host poses throughout the ENTIRE LISTEN bar — even after
-        # the white banner fades out mid-bar — right up until the PLAY bar begins!
-        if phase == "LISTEN":
-            _record_host(frame, ts)
-            # Run at full capture speed (~50-60 FPS) during LISTEN; only yield if faster than 65 FPS.
+            # CRITICAL: keep recording host poses throughout the ENTIRE LISTEN bar — even after
+            # the white banner fades out mid-bar — right up until the PLAY bar begins!
+            if phase == "LISTEN":
+                _record_host(frame, ts)
+                # Run at full capture speed (~50-60 FPS) during LISTEN; only yield if faster than 65 FPS.
+                elapsed = now_fn() - loop_start
+                if not real_clock:
+                    wait = max(0.0, LISTEN_MIN_STEP_SEC - elapsed)
+                    if wait > 0.002 and not sleep_fn(wait):
+                        break
+                elif elapsed < LISTEN_MIN_STEP_SEC:
+                    if not _precision_wait(
+                        loop_start + LISTEN_MIN_STEP_SEC,
+                        now_fn=now_fn,
+                        sleep_fn=sleep_fn,
+                        is_stopped=is_stopped,
+                        real_clock=True,
+                    ):
+                        break
+                continue
+
+            # In PLAY phase near bar end (waiting for next LISTEN frame-0), poll rapidly without
+            # Windows 15.6ms sleep inflation so next bar's `t_listen` is caught within ~16-20ms.
             elapsed = now_fn() - loop_start
-            if not real_clock:
-                wait = max(0.0, LISTEN_MIN_STEP_SEC - elapsed)
-                if wait > 0.002 and not sleep_fn(wait):
+            est_bar = bar_durations[-1] if bar_durations else 2.0
+            near_bar_end = (ts - t_play) >= max(MIN_BAR_SWITCH_SEC, est_bar - 0.35)
+            step = LISTEN_MIN_STEP_SEC if near_bar_end else PLAY_IDLE_STEP_SEC
+            wait = max(0.0, step - elapsed)
+            if next_note_idx < len(pending_notes):
+                note = pending_notes[next_note_idx]
+                rem = (t_play + note.offset + round_replay_bias) - now_fn()
+                wait = min(wait, max(0.0, rem))
+            if wait > 0.002:
+                if real_clock and wait <= 0.022:
+                    if not _precision_wait(
+                        now_fn() + wait,
+                        now_fn=now_fn,
+                        sleep_fn=sleep_fn,
+                        is_stopped=is_stopped,
+                        real_clock=True,
+                    ):
+                        break
+                elif not sleep_fn(wait):
                     break
-            elif elapsed < LISTEN_MIN_STEP_SEC:
-                if not _precision_wait(
-                    loop_start + LISTEN_MIN_STEP_SEC,
-                    now_fn=now_fn,
-                    sleep_fn=sleep_fn,
-                    is_stopped=is_stopped,
-                    real_clock=True,
-                ):
-                    break
-            continue
+    finally:
+        if capture_instance is not None and (owns_capture or audio_capture is not None):
+            capture_instance.stop()
 
-        # In PLAY phase near bar end (waiting for next LISTEN frame-0), poll rapidly without
-        # Windows 15.6ms sleep inflation so next bar's `t_listen` is caught within ~16-20ms.
-        elapsed = now_fn() - loop_start
-        est_bar = bar_durations[-1] if bar_durations else 2.0
-        near_bar_end = (ts - t_play) >= max(MIN_BAR_SWITCH_SEC, est_bar - 0.35)
-        step = LISTEN_MIN_STEP_SEC if near_bar_end else PLAY_IDLE_STEP_SEC
-        wait = max(0.0, step - elapsed)
-        if next_note_idx < len(pending_notes):
-            note = pending_notes[next_note_idx]
-            rem = (t_play + note.offset + replay_bias) - now_fn()
-            wait = min(wait, max(0.0, rem))
-        if wait > 0.002:
-            if real_clock and wait <= 0.022:
-                if not _precision_wait(
-                    now_fn() + wait,
-                    now_fn=now_fn,
-                    sleep_fn=sleep_fn,
-                    is_stopped=is_stopped,
-                    real_clock=True,
-                ):
-                    break
-            elif not sleep_fn(wait):
-                break
-
-    return RhythmSessionResult(
-        rounds=rounds,
-        notes_played=notes_played,
-        avg_bar_sec=(sum(bar_durations) / len(bar_durations)) if bar_durations else 0.0,
-        outcome="stopped",
-    )
+    return _build_result("stopped")
