@@ -87,12 +87,33 @@ export function petitServerDayKey(now = Date.now()): string {
   return gameDay(now).toISOString().slice(0, 10);
 }
 
+/** 《星布谷地》每周重置为周一 06:00（UTC+8），返回当周周一的 YYYY-MM-DD。 */
+export function petitServerWeekKey(now = Date.now()): string {
+  const day = gameDay(now);
+  day.setUTCDate(day.getUTCDate() - ((day.getUTCDay() + 6) % 7));
+  return day.toISOString().slice(0, 10);
+}
+
 /** 用 UTC 方法操作已平移到游戏服务器时区的时钟。 */
 function serverTimeUntilHour(now: number, hour: number): number {
   const serverNow = now + PETIT_SERVER_OFFSET_MS;
   const next = new Date(serverNow);
   next.setUTCHours(hour, 0, 0, 0);
   if (next.getTime() <= serverNow) next.setUTCDate(next.getUTCDate() + 1);
+  return next.getTime() - serverNow;
+}
+
+/** 计算距下一个服务器周一 06:00（UTC+8）的毫秒数。 */
+export function serverTimeUntilWeeklyReset(now = Date.now()): number {
+  const serverNow = now + PETIT_SERVER_OFFSET_MS;
+  const next = new Date(serverNow);
+  next.setUTCHours(PETIT_DAILY_RESET_HOUR, 0, 0, 0);
+  const daysSinceMonday = (next.getUTCDay() + 6) % 7;
+  let daysUntilMonday = (7 - daysSinceMonday) % 7;
+  if (daysUntilMonday === 0 && next.getTime() <= serverNow) {
+    daysUntilMonday = 7;
+  }
+  next.setUTCDate(next.getUTCDate() + daysUntilMonday);
   return next.getTime() - serverNow;
 }
 
@@ -107,6 +128,17 @@ export function formatCountdownMs(ms: number): string {
 
 export function nextDailyResetCountdown(now = Date.now()): string {
   return formatCountdownMs(serverTimeUntilHour(now, PETIT_DAILY_RESET_HOUR));
+}
+
+export function nextWeeklyResetCountdown(now = Date.now()): string {
+  const ms = serverTimeUntilWeeklyReset(now);
+  const totalHours = Math.floor(Math.max(0, ms) / HOUR_MS);
+  if (totalHours >= 24) {
+    const days = Math.floor(totalHours / 24);
+    const hours = totalHours % 24;
+    return i18n.t('dailyTodo.countdownDH', { days, hours });
+  }
+  return formatCountdownMs(ms);
 }
 
 export function cropMarketWindowInfo(now = Date.now()): { label: string; nextLabel: string; countdown: string } {
@@ -144,11 +176,10 @@ export function petitDailyProgress(
   return record.items;
 }
 export function periodKey(task: string, now = Date.now()): string {
-  const day = gameDay(now);
   if (task === 'weekly_free_gifts') {
-    day.setUTCDate(day.getUTCDate() - (day.getUTCDay() + 6) % 7);
-    return day.toISOString().slice(0, 10);
+    return petitServerWeekKey(now);
   }
+  const day = gameDay(now);
   const month = day.toISOString().slice(0, 7);
   return task === 'crown' ? `${month}-${day.getUTCDate() < 16 ? '01' : '16'}` : month;
 }

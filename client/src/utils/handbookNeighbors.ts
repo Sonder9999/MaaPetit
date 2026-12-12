@@ -1,14 +1,14 @@
 import data from '@/data/handbook/neighbors.json';
 import { matchesHandbookQuery, matchesProgress, type HandbookNames } from './handbook';
 
-interface Gift {
+export interface NeighborGift {
   kind: string;
   name: string;
   itemCount?: number;
   preview?: string[];
 }
 
-interface Neighbor {
+export interface Neighbor {
   id: string;
   gameId: number;
   names: HandbookNames;
@@ -24,18 +24,31 @@ interface Neighbor {
   bestieOutfit: { names: HandbookNames } | null;
   bond: { level: number; unlock: string }[];
   rewards: { level: number; name: string }[];
-  gifts: Record<'love' | 'like' | 'dislike', Gift[]>;
+  gifts: Record<'love' | 'like' | 'dislike', NeighborGift[]>;
   encounterIsletIds: string[];
 }
+
+export type NeighborFilterMode = 'all' | 'settled' | 'owned' | 'missing';
 
 export const neighbors: readonly Neighbor[] = data;
 export const neighborById = new Map(neighbors.map((neighbor) => [neighbor.id, neighbor]));
 
-export function filterNeighbors(query: string, mode: 'all' | 'missing' | 'owned', met: ReadonlySet<string>) {
-  return neighbors.filter((neighbor) =>
-    matchesProgress(mode, met.has(neighbor.id)) &&
-    matchesHandbookQuery(query, ...Object.values(neighbor.names), neighbor.nickname, ...neighbor.hobbies),
-  );
+export function filterNeighbors(
+  query: string,
+  mode: NeighborFilterMode,
+  met: ReadonlySet<string>,
+  settled?: ReadonlySet<string>,
+) {
+  return neighbors.filter((neighbor) => {
+    const progressMatched =
+      mode === 'settled'
+        ? Boolean(settled?.has(neighbor.id))
+        : matchesProgress(mode, met.has(neighbor.id));
+    return (
+      progressMatched &&
+      matchesHandbookQuery(query, ...Object.values(neighbor.names), neighbor.nickname, ...neighbor.hobbies)
+    );
+  });
 }
 
 const activityHobbies: Readonly<Record<string, string>> = {

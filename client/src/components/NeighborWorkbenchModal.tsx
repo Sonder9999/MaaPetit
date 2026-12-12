@@ -1,15 +1,23 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
+import clsx from 'clsx';
+import { Home } from 'lucide-react';
 import { useHandbookProgress } from '@/hooks/useHandbookProgress';
+import { useAccountStateStore } from '@/stores/accountStateStore';
+import { resolveSettledScope, useSettledNeighborsStore } from '@/stores/settledNeighborsStore';
 import { daysUntilBirthday, handbookName } from '@/utils/handbook';
 import { cuisineByName } from '@/utils/handbookCooking';
-import { filterNeighbors, neighborById, neighbors } from '@/utils/handbookNeighbors';
+import {
+  filterNeighbors,
+  neighborById,
+  neighbors,
+  type NeighborFilterMode,
+} from '@/utils/handbookNeighbors';
 import { isletById } from '@/utils/handbookStarsea';
 import { DialogFrame } from './ui/DialogFrame';
 import { HandbookItemIcon } from './handbook/HandbookItemIcon';
 import { RecipePeekCard } from './handbook/RecipePeekCard';
 import {
-  HandbookCard,
   HandbookChoice,
   HandbookHero,
   HandbookLayoutToggle,
@@ -21,8 +29,8 @@ import {
   HandbookSection,
   handbookControl,
   handbookGrid,
+  handbookSelected,
   type HandbookLayout,
-  type ProgressFilter,
 } from './handbook/HandbookUI';
 
 const neighborIds = new Set(neighborById.keys());
@@ -53,14 +61,32 @@ export function NeighborWorkbenchModal({
   const isPage = variant === 'page';
   const [id, setId] = useState(initialNeighborId);
   const [query, setQuery] = useState('');
-  const [mode, setMode] = useState<ProgressFilter>('all');
+  const [mode, setMode] = useState<NeighborFilterMode>('all');
   const [layout, setLayout] = useState<HandbookLayout>('grid');
   const [peekRecipeId, setPeekRecipeId] = useState<string | null>(null);
-  const { owned, saveFailed, toggle, mark } = useHandbookProgress(
+  const { owned, saveFailed: metSaveFailed, toggle, mark } = useHandbookProgress(
     'maapetit-neighbor-met-v1',
     neighborIds,
     open,
   );
+  const accountData = useAccountStateStore((s) => s.data);
+  const settledIds = useSettledNeighborsStore((s) => s.settledIds);
+  const settledSaveFailed = useSettledNeighborsStore((s) => s.saveFailed);
+  const setSettledScope = useSettledNeighborsStore((s) => s.setScope);
+  const toggleSettled = useSettledNeighborsStore((s) => s.toggleSettled);
+  const settled = useMemo(() => new Set(settledIds), [settledIds]);
+  const saveFailed = metSaveFailed || settledSaveFailed;
+
+  useEffect(() => {
+    setSettledScope(resolveSettledScope(accountData));
+  }, [accountData, setSettledScope]);
+
+  const handleToggleSettled = (neighborId: string) => {
+    const nextSettled = toggleSettled(neighborId);
+    if (nextSettled && !owned.has(neighborId)) {
+      mark([neighborId], true);
+    }
+  };
 
   const lastAppliedJumpSeqRef = useRef<number>(0);
 
@@ -76,7 +102,7 @@ export function NeighborWorkbenchModal({
   }, [open, isPage, jumpSeq, initialNeighborId]);
 
   const neighbor = id ? neighborById.get(id) : undefined;
-  const visible = filterNeighbors(query, mode, owned);
+  const visible = filterNeighbors(query, mode, owned, settled);
   const name = neighbor && handbookName(neighbor.names, language);
   const recipe = neighbor && cuisineByName.get(neighbor.recipe.names['zh-CN']);
   const friend = neighbor?.friendId ? neighborById.get(neighbor.friendId) : undefined;
@@ -95,14 +121,29 @@ export function NeighborWorkbenchModal({
             .join(' · ')}
         </p>
         <p className="text-sm text-text-secondary">{neighbor.playerNicknames.join(' · ')}</p>
-        <button
-          type="button"
-          onClick={() => toggle(neighbor.id)}
-          aria-pressed={owned.has(neighbor.id)}
-          className={handbookControl}
-        >
-          {t(owned.has(neighbor.id) ? 'handbook.met' : 'handbook.markMet')}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => toggle(neighbor.id)}
+            aria-pressed={owned.has(neighbor.id)}
+            className={clsx(handbookControl, owned.has(neighbor.id) && handbookSelected)}
+          >
+            {t(owned.has(neighbor.id) ? 'handbook.met' : 'handbook.markMet')}
+          </button>
+          <button
+            type="button"
+            onClick={() => handleToggleSettled(neighbor.id)}
+            aria-pressed={settled.has(neighbor.id)}
+            className={clsx(
+              handbookControl,
+              'inline-flex items-center gap-1.5',
+              settled.has(neighbor.id) && handbookSelected,
+            )}
+          >
+            <Home className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            <span>{t(settled.has(neighbor.id) ? 'handbook.settled' : 'handbook.markSettled')}</span>
+          </button>
+        </div>
       </HandbookHero>
 
       <HandbookSection title={t('handbook.gifts')}>
@@ -271,12 +312,20 @@ export function NeighborWorkbenchModal({
       saveFailed={saveFailed}
       headerExtra={
         isPage ? (
-          <HandbookProgressPill
-            label={t('handbook.met')}
-            current={owned.size}
-            total={neighbors.length}
-            tone="ok"
-          />
+          <div className="flex items-center gap-2">
+            <HandbookProgressPill
+              label={t('handbook.settled')}
+              current={settled.size}
+              total={neighbors.length}
+              tone="accent"
+            />
+            <HandbookProgressPill
+              label={t('handbook.met')}
+              current={owned.size}
+              total={neighbors.length}
+              tone="ok"
+            />
+          </div>
         ) : undefined
       }
     >
@@ -297,8 +346,9 @@ export function NeighborWorkbenchModal({
                 onChange={setMode}
                 options={[
                   { id: 'all', label: `${t('handbook.all')} ${neighbors.length}` },
-                  { id: 'missing', label: `${t('handbook.unmet')} ${neighbors.length - owned.size}` },
+                  { id: 'settled', label: `${t('handbook.settled')} ${settled.size}` },
                   { id: 'owned', label: `${t('handbook.met')} ${owned.size}` },
+                  { id: 'missing', label: `${t('handbook.unmet')} ${neighbors.length - owned.size}` },
                 ]}
               />
             </div>
@@ -328,33 +378,73 @@ export function NeighborWorkbenchModal({
           {visible.length ? (
             layout === 'list' ? (
               <div className="space-y-2">
-                {visible.map((item) => (
-                  <HandbookCard
-                    key={item.id}
-                    name={handbookName(item.names, language)}
-                    icon={item.names['zh-CN']}
-                    layout="list"
-                    onOpen={() => setId(item.id)}
-                    badge={item.hobbies.slice(0, 2).join(' · ')}
-                    subtitle={
-                      <>
-                        {item.nickname} · {t('handbook.birthday', item.birthday)} ·{' '}
-                        {handbookName(item.recipe.names, language)}
-                      </>
-                    }
-                    mark={{
-                      checked: owned.has(item.id),
-                      label: `${t('handbook.markMet')} · ${handbookName(item.names, language)}`,
-                      onToggle: () => toggle(item.id),
-                    }}
-                  />
-                ))}
+                {visible.map((item) => {
+                  const displayName = handbookName(item.names, language);
+                  const isSettled = settled.has(item.id);
+                  return (
+                    <article
+                      key={item.id}
+                      className="relative flex items-center justify-between gap-3 rounded-[8px] border border-border bg-bg-elevated px-3.5 py-2.5 shadow-[var(--mp-card-shadow)] hover:border-border-strong transition-colors"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => setId(item.id)}
+                        className="flex min-w-0 flex-1 items-center gap-3 text-left focus-visible:outline-2 focus-visible:outline-accent rounded-[6px]"
+                      >
+                        <span className="shrink-0 grid place-items-center w-10 h-10 rounded-[8px] bg-bg-panel border border-border/60 overflow-hidden">
+                          <HandbookItemIcon name={item.names['zh-CN']} size={34} rounded />
+                        </span>
+                        <span className="flex min-w-0 flex-1 flex-col gap-1">
+                          <span className="flex flex-wrap items-center gap-1.5 min-w-0">
+                            <span className="break-words text-sm font-semibold text-text-primary leading-5">
+                              {displayName}
+                            </span>
+                            {isSettled && (
+                              <span className="mp-pill mp-pill-accent">
+                                <Home className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                <span>{t('handbook.settled')}</span>
+                              </span>
+                            )}
+                            <span className="mp-pill mp-pill-neutral border-accent/35 text-text-primary">
+                              {item.hobbies.slice(0, 2).join(' · ')}
+                            </span>
+                          </span>
+                          <span className="break-words text-xs text-text-secondary leading-4">
+                            {item.nickname} · {t('handbook.birthday', item.birthday)} ·{' '}
+                            {handbookName(item.recipe.names, language)}
+                          </span>
+                        </span>
+                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          aria-pressed={isSettled}
+                          aria-label={`${t(isSettled ? 'handbook.unmarkSettled' : 'handbook.markSettled')} · ${displayName}`}
+                          title={t(isSettled ? 'handbook.unmarkSettled' : 'handbook.markSettled')}
+                          onClick={() => handleToggleSettled(item.id)}
+                          className={clsx(
+                            'mp-icon-btn !w-7 !h-7',
+                            isSettled && '!border-accent !bg-[var(--mp-accent-soft)] !text-accent',
+                          )}
+                        >
+                          <Home className="w-3.5 h-3.5" aria-hidden="true" />
+                        </button>
+                        <HandbookMark
+                          checked={owned.has(item.id)}
+                          label={`${t('handbook.markMet')} · ${displayName}`}
+                          onToggle={() => toggle(item.id)}
+                        />
+                      </div>
+                    </article>
+                  );
+                })}
               </div>
             ) : (
               <div className={handbookGrid}>
                 {visible.map((item) => {
                   const displayName = handbookName(item.names, language);
                   const recipeName = handbookName(item.recipe.names, language);
+                  const isSettled = settled.has(item.id);
                   return (
                     <article key={item.id} className="mp-dex-card">
                       <div className="mp-dex-card-top !items-center">
@@ -362,13 +452,21 @@ export function NeighborWorkbenchModal({
                           <HandbookItemIcon name={item.names['zh-CN']} size={40} rounded />
                         </div>
                         <div className="mp-dex-card-info">
-                          <button
-                            type="button"
-                            onClick={() => setId(item.id)}
-                            className="mp-dex-card-title text-left after:absolute after:inset-0 after:rounded-[8px]"
-                          >
-                            {displayName}
-                          </button>
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() => setId(item.id)}
+                              className="mp-dex-card-title text-left after:absolute after:inset-0 after:rounded-[8px]"
+                            >
+                              {displayName}
+                            </button>
+                            {isSettled && (
+                              <span className="mp-pill mp-pill-accent shrink-0">
+                                <Home className="w-3 h-3 shrink-0" aria-hidden="true" />
+                                <span>{t('handbook.settled')}</span>
+                              </span>
+                            )}
+                          </div>
                           <div className="mp-dex-card-meta">
                             <span>{item.nickname}</span>
                             <span>·</span>
@@ -384,12 +482,25 @@ export function NeighborWorkbenchModal({
                             </span>
                           </div>
                         </div>
-                        <div className="relative z-10 self-start">
+                        <div className="relative z-10 self-start flex flex-col items-center gap-1.5">
                           <HandbookMark
                             checked={owned.has(item.id)}
                             label={`${t('handbook.markMet')} · ${displayName}`}
                             onToggle={() => toggle(item.id)}
                           />
+                          <button
+                            type="button"
+                            aria-pressed={isSettled}
+                            aria-label={`${t(isSettled ? 'handbook.unmarkSettled' : 'handbook.markSettled')} · ${displayName}`}
+                            title={t(isSettled ? 'handbook.unmarkSettled' : 'handbook.markSettled')}
+                            onClick={() => handleToggleSettled(item.id)}
+                            className={clsx(
+                              'mp-icon-btn !w-7 !h-7',
+                              isSettled && '!border-accent !bg-[var(--mp-accent-soft)] !text-accent',
+                            )}
+                          >
+                            <Home className="w-3.5 h-3.5" aria-hidden="true" />
+                          </button>
                         </div>
                       </div>
                     </article>

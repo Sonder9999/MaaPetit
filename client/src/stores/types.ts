@@ -64,6 +64,7 @@ export type PageView =
   | 'neighbor'
   | 'creature'
   | 'starsea'
+  | 'dailyTodo'
   | 'assist';
 
 // 定时执行状态信息

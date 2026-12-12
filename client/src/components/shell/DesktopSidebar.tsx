@@ -22,6 +22,7 @@ interface SidebarNavItem {
 }
 
 const PLANNING_ITEMS: SidebarNavItem[] = [
+  { page: 'dailyTodo', labelKey: 'dailyTodo.title', fallback: '每日待办', iconSrc: GAME_ICONS.homeWorld },
   { page: 'crop', labelKey: 'quickAssist.cropTileTitle', fallback: '作物与堆肥', iconSrc: GAME_ICONS.wheat },
   { page: 'flower', labelKey: 'quickAssist.flowerTileTitle', fallback: '花朵杂交', iconSrc: GAME_ICONS.flower },
   { page: 'cooking', labelKey: 'quickAssist.cookingTileTitle', fallback: '料理食谱', iconSrc: GAME_ICONS.dish },

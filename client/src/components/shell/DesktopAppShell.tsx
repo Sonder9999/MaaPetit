@@ -39,6 +39,11 @@ const StarseaWorkbenchModal = lazy(() =>
     default: m.StarseaWorkbenchModal,
   })),
 );
+const DailyTodoPage = lazy(() =>
+  import('@/components/DailyTodoPage').then((m) => ({
+    default: m.DailyTodoPage,
+  })),
+);
 
 export interface DesktopAppShellProps {
   backgroundImageDataUrl?: string;
@@ -173,6 +178,25 @@ export function DesktopAppShell({
         return <Suspense fallback={null}>{statisticsView}</Suspense>;
       case 'settings':
         return <Suspense fallback={null}>{settingsView}</Suspense>;
+      case 'dailyTodo':
+        return (
+          <Suspense fallback={loadingFallback}>
+            <DailyTodoPage
+              onOpenNeighborHandbook={(neighborId) =>
+                openNeighborPage(neighborId ?? null, {
+                  fromPage: 'dailyTodo',
+                  label: t('dailyTodo.title', '每日待办'),
+                })
+              }
+              onJumpToRecipe={(recipeId) =>
+                openCookingPage(recipeId, {
+                  fromPage: 'dailyTodo',
+                  label: t('dailyTodo.title', '每日待办'),
+                })
+              }
+            />
+          </Suspense>
+        );
       case 'crop':
       case 'flower':
       case 'cooking':
