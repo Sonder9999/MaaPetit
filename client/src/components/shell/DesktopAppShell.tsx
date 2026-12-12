@@ -39,6 +39,11 @@ const StarseaWorkbenchModal = lazy(() =>
     default: m.StarseaWorkbenchModal,
   })),
 );
+const BlueprintGuidePage = lazy(() =>
+  import('@/components/BlueprintGuidePage').then((m) => ({
+    default: m.BlueprintGuidePage,
+  })),
+);
 
 export interface DesktopAppShellProps {
   backgroundImageDataUrl?: string;
@@ -171,6 +176,12 @@ export function DesktopAppShell({
         );
       case 'statistics':
         return <Suspense fallback={null}>{statisticsView}</Suspense>;
+      case 'blueprint':
+        return (
+          <Suspense fallback={loadingFallback}>
+            <BlueprintGuidePage />
+          </Suspense>
+        );
       case 'settings':
         return <Suspense fallback={null}>{settingsView}</Suspense>;
       case 'crop':

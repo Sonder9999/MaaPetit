@@ -64,6 +64,7 @@ export type PageView =
   | 'neighbor'
   | 'creature'
   | 'starsea'
+  | 'blueprint'
   | 'assist';
 
 // 定时执行状态信息

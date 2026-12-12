@@ -898,6 +898,7 @@ pub async fn start_web_server(
         .route("/redeem-codes", get(handle_get_redeem_codes_state))
         .route("/redeem-codes/status", post(handle_set_redeem_code_status))
         .route("/fishing-stats", get(handle_get_fishing_stats))
+        .route("/blueprint/snapshot", get(handle_get_blueprint_snapshot))
         .route("/fishing-stats/clear", post(handle_clear_fishing_stats))
         .route(
             "/config",
@@ -2081,6 +2082,10 @@ async fn handle_set_redeem_code_status(
 struct FishingStatsQuery {
     #[serde(rename = "accountKey")]
     account_key: Option<String>,
+}
+
+async fn handle_get_blueprint_snapshot() -> impl IntoResponse {
+    Json(crate::commands::blueprint::get_snapshot_for_web())
 }
 
 async fn handle_get_fishing_stats(
