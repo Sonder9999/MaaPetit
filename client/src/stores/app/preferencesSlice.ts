@@ -19,6 +19,7 @@ import { isTauri } from '@/utils/paths';
 import { moveItem } from '../helpers';
 import { persistRuntimeLogs } from '@/utils/runtimeLogPersistence';
 import { DEFAULT_LOG_RETENTION_DAYS, VALID_LOG_RETENTION_DAYS } from '@/utils/storagePolicy';
+import { DEFAULT_VISION_OVERLAY_OPTIONS } from '@/windows/visionTypes';
 import type { AppState } from '../types';
 import type { AppStore } from './storeTypes';
 import { lookupInterfaceI18n, syncPresetInstanceNames } from './interfaceI18n';
@@ -208,6 +209,11 @@ export function createPreferencesSlice(set: AppStore['setState'], get: AppStore[
     },
     updateMinimapSettings: (patch) =>
       set((state) => ({ minimapSettings: { ...state.minimapSettings, ...patch } })),
+
+    // 游戏画面内透明视觉叠加层配置（不落盘，默认关闭，开启后贴合游戏客户区）
+    visionOverlaySettings: { ...DEFAULT_VISION_OVERLAY_OPTIONS },
+    updateVisionOverlaySettings: (patch) =>
+      set((state) => ({ visionOverlaySettings: { ...state.visionOverlaySettings, ...patch } })),
 
     // 全局快捷键注册失败信息（不落盘，仅本次运行）
     globalHotkeyError: null,

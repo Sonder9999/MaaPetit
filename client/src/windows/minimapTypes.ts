@@ -2,6 +2,8 @@
 
 export type MinimapViewMode = 'follow' | 'overview';
 
+export type MinimapBaseLayer = 'cache' | 'scan' | 'fused';
+
 export type MinimapWindowMode = 'overlay' | 'windowed';
 
 export type MinimapEditTool = 'navigate' | 'toggle' | 'include_rect' | 'exclude_rect';
@@ -32,6 +34,10 @@ export interface MinimapSettings {
   windowMode: MinimapWindowMode;
   /** 悬浮模式下是否允许被截屏工具捕获（默认 false 开启防截屏保护；窗口模式下恒允许） */
   allowCapture: boolean;
+  /** 底图渲染模式：cache=缓存地形层 / scan=扫描底图层 / fused=融合叠加层 */
+  baseLayer?: MinimapBaseLayer;
+  /** 跟随模式下是否根据当前目标距离自动调整缩放倍率 */
+  autoZoomFollow?: boolean;
 }
 
 export const DEFAULT_MINIMAP_SETTINGS: MinimapSettings = {
@@ -45,6 +51,8 @@ export const DEFAULT_MINIMAP_SETTINGS: MinimapSettings = {
   editHotkey: 'Alt+Shift+M',
   windowMode: 'overlay',
   allowCapture: false,
+  baseLayer: 'fused',
+  autoZoomFollow: true,
 };
 
 export interface MinimapPose {
@@ -99,6 +107,40 @@ export interface MinimapProgress {
   skipped: number;
 }
 
+export interface MinimapFishingTourPoint {
+  id?: number;
+  x: number;
+  y: number;
+  view_yaw_deg?: number | null;
+  yaw_deg?: number | null;
+  sweep_deg?: number | null;
+  sweep_end?: [number, number] | null;
+  state?: 'pending' | 'current' | 'visited' | 'skipped' | 'unreachable' | 'blacklisted' | string;
+  status?: 'pending' | 'current' | 'visited' | 'skipped' | 'unreachable' | 'blacklisted' | string;
+  label?: string;
+}
+
+export interface MinimapFishingTourTelemetry {
+  loop: number;
+  estimated_s: number;
+  elapsed_s: number;
+  rate_per_hour: number;
+}
+
+export interface MinimapFishingTour {
+  tour_points: MinimapFishingTourPoint[];
+  current_index: number;
+  visited_indices: number[];
+  target_xy?: [number, number] | null;
+  heading_deg?: number | null;
+  reanchored_seq: number;
+  tour_path?: Array<[number, number]>;
+  skipped_indices?: number[];
+  unreachable_indices?: number[];
+  blacklisted_indices?: number[];
+  telemetry?: MinimapFishingTourTelemetry;
+}
+
 export interface MinimapSnapshot {
   schema_version: number;
   updated_at_ms: number;
@@ -119,6 +161,9 @@ export interface MinimapSnapshot {
   progress: MinimapProgress;
   trees: MinimapTreeItem[];
   overrides_revision: number;
+  fishing_tour?: MinimapFishingTour | null;
+  available_layers?: MinimapBaseLayer[];
+  reanchored_seq?: number;
 }
 
 export type RectTuple = [number, number, number, number];

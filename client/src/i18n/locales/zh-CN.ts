@@ -4060,6 +4060,18 @@ export default {
     zSourceNavmesh: 'NavMesh',
     zSourceInferredTier: '地形推断',
     zSourceNone: '未知',
+    layerSwitch: '切换地图图层（融合 / 缓存地形 / 扫描底图）',
+    layerFused: '融合',
+    layerCache: '缓存',
+    layerScan: '扫描',
+    autoZoomOn: '关闭自动缩放跟随',
+    autoZoomOff: '开启自动缩放跟随',
+    fishingTourProgress: '钓点 {{current}}/{{total}}',
+    visionOverlayTitle: '画面视觉叠加层',
+    visionOverlayHint: '在游戏画面内实时叠加 YOLO 检测框、寻路航点箭头与背包扫描识别格点',
+    visionOverlayYolo: '显示 YOLO 检测框',
+    visionOverlayNav: '显示寻路航点引导',
+    visionOverlayBackpack: '显示背包扫描格点',
   },
   stats: {
     page: {

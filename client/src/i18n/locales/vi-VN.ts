@@ -4000,6 +4000,18 @@ export default {
     zSourceNavmesh: "NavMesh",
     zSourceInferredTier: "Tầng suy luận",
     zSourceNone: "Không rõ",
+    layerSwitch: "Chuyển lớp bản đồ (Hợp nhất / Địa hình bộ nhớ đệm / Nền quét)",
+    layerFused: "Hợp nhất",
+    layerCache: "Bộ nhớ đệm",
+    layerScan: "Quét",
+    autoZoomOn: "Tắt tự động thu phóng theo dõi",
+    autoZoomOff: "Bật tự động thu phóng theo dõi",
+    fishingTourProgress: "Điểm câu {{current}}/{{total}}",
+    visionOverlayTitle: "Lớp phủ thị giác trong game",
+    visionOverlayHint: "Hiển thị khung phát hiện YOLO, mũi tên dẫn đường và ô quét túi đồ trực tiếp trên cửa sổ game",
+    visionOverlayYolo: "Hiển thị khung phát hiện YOLO",
+    visionOverlayNav: "Hiển thị hướng dẫn điểm đến",
+    visionOverlayBackpack: "Hiển thị ô quét túi đồ",
   },
   stats: {
     page: {
