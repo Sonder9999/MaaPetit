@@ -3,7 +3,8 @@ import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
 import clsx from 'clsx';
 import { Backpack, Play, RefreshCw, Square } from 'lucide-react';
-import { presetBagSection, startBagScan, stopBagScan, toggleBagSection, useBag } from '@/services/bagService';
+import { presetBagSection, startBagScan, stopBagScan, toggleBagTab, useBag } from '@/services/bagService';
+import { ALL_BAG_TABS, type BagTabId } from '@/services/backpackService';
 import { BAG_SECTIONS, bagEntry, type BagShelf } from '@/utils/bagLiving';
 import type { LivingCatalogId } from '@/utils/livingCatalog';
 import { Button } from '../ui/Button';
@@ -11,16 +12,20 @@ import { DialogFrame } from '../ui/DialogFrame';
 import { LivingIconDownloads } from './LivingIconDownloads';
 
 /** 按游戏背包的页签叫：那里是「服装」，图鉴和万象收藏里是「服饰」 */
-const SECTION_LABELS: Readonly<Record<LivingCatalogId, string>> = {
+const TAB_LABELS: Readonly<Record<BagTabId, string>> = {
   furniture: 'bag.tabFurniture',
   clothing: 'bag.tabClothing',
+  consumables: 'bag.tabConsumables',
+  planting: 'bag.tabPlanting',
+  creatures: 'bag.tabCreatures',
+  other: 'bag.tabOther',
 };
 
 /** 「扫描背包」按钮和窗口；`section` 是所在的页面，默认只扫那一类 */
 export function BagControls({ section }: { section: LivingCatalogId }) {
   const { t, i18n } = useTranslation();
   const [open, setOpen] = useState(false);
-  const { busy, stopping, sections, lines, shelves, loadFailed } = useBag();
+  const { busy, stopping, tabs, lines, shelves, fullResults, loadFailed } = useBag();
   const label = t(busy ? 'bag.running' : 'bag.trigger');
 
   const summary = (key: LivingCatalogId, shelf: BagShelf) => {
@@ -31,7 +36,7 @@ export function BagControls({ section }: { section: LivingCatalogId }) {
       <div key={key} className="space-y-0.5" data-bag-summary={key}>
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <span className="font-medium text-text-primary">
-            {t('bag.found', { section: t(SECTION_LABELS[key]), count: counts.length })}
+            {t('bag.found', { section: t(TAB_LABELS[key]), count: counts.length })}
           </span>
           <span className="tabular-nums text-text-muted">{t('bag.scannedAt', { time: bagTime(shelf.at, i18n.language) })}</span>
         </div>
@@ -41,7 +46,31 @@ export function BagControls({ section }: { section: LivingCatalogId }) {
       </div>
     );
   };
-  const scanned = BAG_SECTIONS.flatMap((key) => (shelves[key] ? [summary(key, shelves[key])] : []));
+  const extraSummary = (key: Exclude<BagTabId, LivingCatalogId>) => {
+    const tabResult = fullResults[key];
+    if (!tabResult) return null;
+    const items = tabResult.items ?? [];
+    const unread = items.filter((item) => item.count === null || item.count === undefined).length;
+    return (
+      <div key={key} className="space-y-0.5" data-bag-summary={key}>
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <span className="font-medium text-text-primary">
+            {t('bag.found', { section: t(TAB_LABELS[key]), count: items.length })}
+          </span>
+        </div>
+        {(tabResult.unknown ?? 0) > 0 && <p className="text-warning">{t('bag.unknown', { count: tabResult.unknown })}</p>}
+        {unread > 0 && <p className="text-text-secondary">{t('bag.unread', { count: unread })}</p>}
+      </div>
+    );
+  };
+  const scanned = [
+    ...BAG_SECTIONS.flatMap((key) => (shelves[key] ? [summary(key, shelves[key])] : [])),
+    ...ALL_BAG_TABS.filter((key): key is Exclude<BagTabId, LivingCatalogId> => !(BAG_SECTIONS as readonly string[]).includes(key))
+      .flatMap((key) => {
+        const node = extraSummary(key);
+        return node ? [node] : [];
+      }),
+  ];
 
   return (
     <>
@@ -97,18 +126,18 @@ export function BagControls({ section }: { section: LivingCatalogId }) {
           <div className="space-y-1.5">
             <div className="font-medium text-text-secondary">{t('bag.scopeLabel')}</div>
             <div className="flex flex-wrap gap-2">
-              {BAG_SECTIONS.map((key) => {
-                const selected = sections.includes(key);
+              {ALL_BAG_TABS.map((key) => {
+                const selected = tabs.includes(key);
                 return (
                   <button
                     key={key}
                     type="button"
                     aria-pressed={selected}
                     disabled={busy}
-                    onClick={() => toggleBagSection(key)}
+                    onClick={() => toggleBagTab(key)}
                     className={clsx('mp-btn mp-btn-sm transition-colors', selected ? 'mp-btn-selected' : 'text-text-secondary')}
                   >
-                    {t(SECTION_LABELS[key])}
+                    {t(TAB_LABELS[key])}
                   </button>
                 );
               })}

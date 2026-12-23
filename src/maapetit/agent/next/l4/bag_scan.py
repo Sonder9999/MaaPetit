@@ -67,6 +67,19 @@ def opened_path(tab: str) -> Path:
     return cache_path("bag-pictures", f"{tab}.npz")
 
 
+_LEGACY_TABS = frozenset({"furniture", "clothing"})
+_ALBUM_SECTION_MAP = {"furniture": "furniture", "clothing": "clothing", "creatures": "creature", "planting": "plant"}
+
+
+def _format_item(tab: BagTab, item) -> dict[str, Any]:
+    if tab.key in _LEGACY_TABS:
+        return {"name": item.name, "count": item.count}
+    entry: dict[str, Any] = {"name": item.name, "count": item.count, "quality": item.quality}
+    if tab.has_stars:
+        entry["star"] = item.star
+    return entry
+
+
 class BagReport(ScanReport):
     """What the backpack scan reports: the ``account`` it belongs to, and per tab how many cells, how
     many not recognised, and the items in the order of the list. ``count`` is null when the number
@@ -83,14 +96,17 @@ class BagReport(ScanReport):
     def read(self, tab: BagTab, reading: BagReading, text: str) -> None:
         self._results[tab.key] = {
             "cells": reading.cells, "unknown": reading.unknown,
-            "items": [{"name": item.name, "count": item.count} for item in reading.items],
+            "items": [_format_item(tab, item) for item in reading.items],
         }
         self.publish(text, required=True)
 
 
 def album_pictures(tab: BagTab):
-    """What the album scan kept of the section of the same name."""
-    section = next(section for section in ALBUM_SECTIONS if section.key == tab.key)
+    """What the album scan kept of the section matching ``tab``, or empty when none applies."""
+    section_key = _ALBUM_SECTION_MAP.get(tab.key)
+    section = next((s for s in ALBUM_SECTIONS if s.key == section_key), None) if section_key is not None else None
+    if section is None:
+        return {}
     return {name: picture for part in section.tabs for name, picture in load_pictures(pictures_path(part.key)).items()}
 
 

@@ -9,7 +9,14 @@ import type { LivingCatalogId } from '@/utils/livingCatalog';
 import { loggers } from '@/utils/logger';
 import { isTauri } from '@/utils/paths';
 import { randomUUID } from '@/utils/randomUUID';
-import { fetchBackpack, saveBackpackScan, type BackpackView } from './backpackService';
+import {
+  ALL_BAG_TABS,
+  fetchBackpack,
+  saveBackpackScan,
+  type BackpackView,
+  type BagTabId,
+  type FullBagResults,
+} from './backpackService';
 import { watchJournal } from './hostClient';
 
 const INSTANCE_ID = 'maapetit-bag-scan';
@@ -19,15 +26,17 @@ interface BagReport {
   lines?: unknown;
   /** 扫描的是哪个账号的背包，扫描开始时就定下 */
   account?: string | null;
-  results?: BagResults | null;
+  results?: (BagResults & FullBagResults) | null;
 }
 
 interface BagState {
   busy: boolean;
   stopping: boolean;
   sections: LivingCatalogId[];
+  tabs: BagTabId[];
   lines: string[];
   shelves: BagShelves;
+  fullResults: FullBagResults;
   /** 存过的件数读不出来 */
   loadFailed: boolean;
 }
@@ -36,8 +45,10 @@ export const useBag = create<BagState>(() => ({
   busy: false,
   stopping: false,
   sections: ['furniture'],
+  tabs: ['furniture'],
   lines: [],
   shelves: {},
+  fullResults: {},
   loadFailed: false,
 }));
 
@@ -77,15 +88,31 @@ function readBagReport(session: string): Promise<BagReport | null> {
 
 /** 打开窗口时只选当前页面的那一类 */
 export function presetBagSection(section: LivingCatalogId): void {
-  if (!cancellation) useBag.setState({ sections: [section] });
+  if (!cancellation) useBag.setState({ sections: [section], tabs: [section] });
 }
 
 export function toggleBagSection(section: LivingCatalogId): void {
   const { sections } = useBag.getState();
   if (cancellation || (sections.includes(section) && sections.length === 1)) return;
-  useBag.setState({
-    sections: BAG_SECTIONS.filter((key) => (key === section ? !sections.includes(key) : sections.includes(key))),
-  });
+  const next = BAG_SECTIONS.filter((key) => (key === section ? !sections.includes(key) : sections.includes(key)));
+  useBag.setState({ sections: next, tabs: next });
+}
+
+/** 选择全 6 页背包扫描的目标页签 */
+export function presetBagTabs(tabs: readonly BagTabId[]): void {
+  if (cancellation || tabs.length === 0) return;
+  const ordered = ALL_BAG_TABS.filter((key) => tabs.includes(key));
+  if (ordered.length === 0) return;
+  const living = ordered.filter((key): key is LivingCatalogId => (BAG_SECTIONS as readonly string[]).includes(key));
+  useBag.setState({ tabs: ordered, sections: living.length ? living : useBag.getState().sections });
+}
+
+export function toggleBagTab(tab: BagTabId): void {
+  const { tabs } = useBag.getState();
+  if (cancellation || (tabs.includes(tab) && tabs.length === 1)) return;
+  const ordered = ALL_BAG_TABS.filter((key) => (key === tab ? !tabs.includes(key) : tabs.includes(key)));
+  const living = ordered.filter((key): key is LivingCatalogId => (BAG_SECTIONS as readonly string[]).includes(key));
+  useBag.setState({ tabs: ordered, sections: living.length ? living : useBag.getState().sections });
 }
 
 export function stopBagScan(): void {
@@ -102,6 +129,9 @@ function addLine(line: string): void {
 /** 把报告里读完的几类存进扫描时登录的账号；一类也没有时什么都不做 */
 async function keepResults(report: BagReport | null): Promise<void> {
   if (!report?.results || !Object.keys(report.results).length) return;
+  useBag.setState({ fullResults: report.results });
+  const hasLiving = BAG_SECTIONS.some((key) => report.results?.[key] !== undefined);
+  if (!hasLiving) return;
   await loadLivingCatalogs(BAG_SECTIONS);
   const scans = countBag(report.results);
   if (!scans || !report.account) throw new Error(i18n.t('bag.invalid'));
@@ -122,7 +152,8 @@ async function keepResults(report: BagReport | null): Promise<void> {
 
 export async function startBagScan(): Promise<void> {
   if (cancellation) return;
-  const { sections } = useBag.getState();
+  const { tabs, sections } = useBag.getState();
+  const targetTabs = tabs.length ? tabs : sections;
   const session = randomUUID().replace(/-/g, '');
   const controller = new AbortController();
   cancellation = controller;
@@ -152,7 +183,7 @@ export async function startBagScan(): Promise<void> {
       taskName: 'bag_scan',
       label: i18n.t('bag.task'),
       entry: 'MaaPetit_BagScanNext',
-      params: { session, tabs: sections },
+      params: { session, tabs: targetTabs },
       signal,
       allowWeb: true,
       pollIntervalMs: 750,

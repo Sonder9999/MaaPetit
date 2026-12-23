@@ -29,7 +29,7 @@ from maapetit.agent.zh_text import normalize_zh_ocr
 from .album import uniform_picture
 from .cooking_ingredients import quantity_has_digit
 from .cooking_inventory import DetectionFailed, StaleBudget, shown_count
-from .item_pictures import CELL
+from .item_pictures import CELL, classify_quality, read_star_rating
 
 
 @dataclass(frozen=True)
@@ -38,9 +38,18 @@ class BagTab:
     title: str    # its name in the game's title
     y: int        # its icon on a 720 px high picture
     stacks: bool  # an item takes one cell and a number, not a cell for every piece
+    aliases: tuple[str, ...] = ()
+    has_stars: bool = False
 
 
-BAG_TABS = (BagTab("furniture", "家具", 447, True), BagTab("clothing", "服装", 389, False))
+BAG_TABS = (
+    BagTab("furniture", "家具", 447, True),
+    BagTab("clothing", "服装", 389, False, aliases=("服饰",)),
+    BagTab("consumables", "消耗品", 216, True, aliases=("工具",)),
+    BagTab("planting", "种植及材料", 273, True, aliases=("种植与材料", "材料", "作物")),
+    BagTab("creatures", "生物", 330, False, has_stars=True),
+    BagTab("other", "其他", 505, True, aliases=("其它", "杂物")),
+)
 TAB_X = 1222
 
 HEADER_ROI = (840, 0, 270, 82)
@@ -142,11 +151,130 @@ class BagRow:
 
 
 # ── pictures ────────────────────────────────────────────────────────────
+_PHASE_OFFSETS = np.array((-0.6, -0.32, 0.0, 0.32, 0.6), np.float64)
+_PHASE_RADIUS = 28.5
+_PHASE_MIN_SCORE = 1.6
+_PHASE_STEPS = 140
+_GUTTER_X = (1183, 1194)
+_GUTTER_Y = (67, 98)
+_ARROW_X = (916, 931)
+_ARROW_LO = np.array((101, 128, 140), np.uint8)
+_ARROW_HI = np.array((137, 164, 176), np.uint8)
+_THUMB_HI = np.array((181, 201, 207), np.uint8)
+
+
+@dataclass(frozen=True)
+class ScrollbarState:
+    """Scrollbar thumb and boundary state read from a uniform backpack frame."""
+
+    has_scrollbar: bool
+    thumb_top: float | None
+    thumb_bottom: float | None
+    at_top: bool
+    at_bottom: bool
+
+    @property
+    def thumb_center(self) -> float | None:
+        if self.thumb_top is None or self.thumb_bottom is None:
+            return None
+        return (self.thumb_top + self.thumb_bottom) / 2.0
+
+    @property
+    def thumb_height(self) -> float | None:
+        if self.thumb_top is None or self.thumb_bottom is None:
+            return None
+        return self.thumb_bottom - self.thumb_top
+
+
 def column_x(column: int, y: float, size: tuple[int, int]) -> float:
     """The centre of a column at the height ``y`` of a uniform picture of ``size`` (height, width)."""
     height, width = size
     down = y - height / 2
     return width - 1280 + COLUMNS[column] + CURVE * down * down + SLANT * down
+
+
+def _phase_score(gray: Frame, start: float, size: tuple[int, int]) -> float:
+    height, width = size
+    ys = np.arange(start, height - GRID_FOOT, ROW_PITCH)
+    if len(ys) == 0:
+        return 0.0
+    total = 0.0
+    votes = 0
+    for row_y in ys:
+        for col in range(len(COLUMNS)):
+            cx = column_x(col, float(row_y), size)
+            xs = np.clip(np.round(cx + _PHASE_RADIUS * _PHASE_OFFSETS).astype(np.int32), 0, width - 1)
+            dys = _PHASE_RADIUS * np.sqrt(1.0 - _PHASE_OFFSETS * _PHASE_OFFSETS)
+            for sign in (-1.0, 1.0):
+                edge = float(row_y) + sign * dys
+                o1 = np.clip(np.round(edge + sign * 1.7).astype(np.int32), 0, height - 1)
+                i1 = np.clip(np.round(edge - sign * 1.7).astype(np.int32), 0, height - 1)
+                o2 = np.clip(np.round(edge + sign * 0.6).astype(np.int32), 0, height - 1)
+                i2 = np.clip(np.round(edge - sign * 0.6).astype(np.int32), 0, height - 1)
+                c1 = np.clip(gray[o1, xs].astype(np.float64) - gray[i1, xs].astype(np.float64), -20.0, 40.0)
+                c2 = np.clip(gray[o2, xs].astype(np.float64) - gray[i2, xs].astype(np.float64), -20.0, 40.0)
+                total += float(np.sum(c1 + 0.65 * c2))
+                votes += len(xs)
+    return total / votes if votes else 0.0
+
+
+def detect_row_phase(picture: Frame) -> list[float]:
+    """Estimate backpack row Y centres via radial edge phase across all four columns.
+
+    Ported from BetterPetitPlanet's ``BackpackLayout.DetectRows`` into MaaPetit's uniform
+    right-anchored coordinate system (compatible with 16:9, 16:10, and ultrawide screens).
+    """
+    height, width = picture.shape[:2]
+    if height < 200 or width < 400:
+        return []
+    gray = cv2.cvtColor(picture, cv2.COLOR_BGR2GRAY)
+    size = (height, width)
+    best_score = 0.0
+    best_anchor = float(WHOLE_TOP)
+    base = max(float(FADES[0]), REST_TOP - ROW_PITCH * 0.5)
+    for phase in range(_PHASE_STEPS):
+        start = base + ROW_PITCH * phase / _PHASE_STEPS
+        score = _phase_score(gray, start, size)
+        if score > best_score:
+            best_score, best_anchor = score, start
+    if best_score < _PHASE_MIN_SCORE:
+        return []
+    rows = [best_anchor + ROW_PITCH * i for i in range(12)]
+    return [y for y in rows if WHOLE_TOP <= y <= height - WHOLE_FOOT]
+
+
+def read_scrollbar(picture: Frame) -> ScrollbarState:
+    """Read scrollbar thumb position or top/bottom arrow affordances from a uniform picture."""
+    height, width = picture.shape[:2]
+    right = width - 1280
+    x0, x1 = max(0, right + _GUTTER_X[0]), min(width, right + _GUTTER_X[1])
+    y0, y1 = _GUTTER_Y[0], max(_GUTTER_Y[0] + 1, height - _GUTTER_Y[1])
+    if x1 > x0 and y1 > y0:
+        gutter = picture[y0:y1, x0:x1]
+        ink = cv2.inRange(gutter, np.array((0, 0, 0), np.uint8), _THUMB_HI)
+        rx, ry, rw, rh = cv2.boundingRect(ink)
+        gh, gw = gutter.shape[:2]
+        if (
+            rh >= gh * 0.025
+            and rx > 0
+            and rx + rw < gw
+            and 2 <= rw < gw * 0.6
+            and int(np.count_nonzero(ink)) > rw * rh * 0.7
+        ):
+            top = ry / gh
+            bottom = (ry + rh) / gh
+            return ScrollbarState(True, top, bottom, top <= 0.005, bottom >= 0.995)
+
+    def has_arrow(cy: int) -> bool:
+        ax0, ax1 = max(0, right + _ARROW_X[0]), min(width, right + _ARROW_X[1])
+        ay0, ay1 = max(0, cy - 6), min(height, cy + 6)
+        if ax1 <= ax0 or ay1 <= ay0:
+            return False
+        area = picture[ay0:ay1, ax0:ax1]
+        mask = cv2.inRange(area, _ARROW_LO, _ARROW_HI)
+        return int(np.count_nonzero(mask)) > area.shape[0] * area.shape[1] * 0.16
+
+    return ScrollbarState(False, None, None, not has_arrow(17), not has_arrow(height - 17))
 
 
 def _discs(picture: Frame) -> tuple[list[tuple[float, float]], Frame]:
@@ -172,21 +300,10 @@ def _discs(picture: Frame) -> tuple[list[tuple[float, float]], Frame]:
     return found, panel
 
 
-def bag_rows(picture: Frame) -> list[BagRow]:
-    """The rows that show whole, top to bottom.
-
-    Discs that stand apart place the rows. The other cells of a row follow from its height, so a
-    badge or the cursor over the edge of a disc does not lose it."""
-    size = picture.shape[0], picture.shape[1]
-    discs, panel = _discs(picture)
-    known: list[tuple[float, float, int]] = []
-    for x, y in discs:
-        offsets = [x - column_x(column, y, size) for column in range(len(COLUMNS))]
-        column = min(range(len(offsets)), key=lambda index: abs(offsets[index]))
-        if abs(offsets[column]) <= 12:
-            known.append((x, y, column))
+def _row_candidates(picture: Frame, known: Sequence[tuple[float, float, int]]) -> tuple[list[float], float]:
     if not known:
-        return []
+        return detect_row_phase(picture), 0.0
+    size = picture.shape[0], picture.shape[1]
     slip = float(np.median([x - column_x(column, y, size) for x, y, column in known]))
     heights: list[list[float]] = []
     for y in sorted(y for _, y, _ in known):
@@ -198,10 +315,29 @@ def bag_rows(picture: Frame) -> list[BagRow]:
     for above, below in zip(rows[:], rows[1:]):
         missed = round((below - above) / ROW_PITCH) - 1
         rows += [above + (below - above) * step / (missed + 1) for step in range(1, missed + 1)]
+    return sorted(rows), slip
+
+
+def bag_rows(picture: Frame) -> list[BagRow]:
+    """The rows that show whole, top to bottom.
+
+    Discs that stand apart place the rows; when contours are sparse or occluded, radial-edge
+    phase estimation (``detect_row_phase``) places the lattice instead."""
+    size = picture.shape[0], picture.shape[1]
+    discs, panel = _discs(picture)
+    known: list[tuple[float, float, int]] = []
+    for x, y in discs:
+        offsets = [x - column_x(column, y, size) for column in range(len(COLUMNS))]
+        column = min(range(len(offsets)), key=lambda index: abs(offsets[index]))
+        if abs(offsets[column]) <= 12:
+            known.append((x, y, column))
+    rows, slip = _row_candidates(picture, known)
+    if not rows:
+        return []
 
     half = CELL // 2
     result = []
-    for row in sorted(rows):
+    for row in rows:
         if not WHOLE_TOP <= row <= size[0] - WHOLE_FOOT:
             continue
         cells, centres = {}, {}
@@ -378,7 +514,8 @@ class BagVision:
         return normalize_zh_ocr("".join(hit.text for hit in hits)).replace(" ", "")
 
     def is_open(self, observation: Observation) -> bool:
-        if any(tab.title in self._text(observation, HEADER_ROI) for tab in BAG_TABS):
+        header = self._text(observation, HEADER_ROI)
+        if any(title in header for tab in BAG_TABS for title in (tab.title, *tab.aliases)):
             return True
         foot = self._text(observation, FOOTER_ROI)
         return any(word in foot for word in SORT_WORDS)
@@ -388,20 +525,33 @@ class BagVision:
         return any(word in text for word in HUD_WORDS)
 
     def shows(self, observation: Observation, tab: BagTab) -> bool:
-        return tab.title in self._text(observation, HEADER_ROI)
+        header = self._text(observation, HEADER_ROI)
+        return any(title in header for title in (tab.title, *tab.aliases))
 
     def rows(self, observation: Observation) -> list[BagRow]:
         return bag_rows(uniform_picture(observation.frame, observation.scales))
+
+    def scrollbar(self, observation: Observation) -> ScrollbarState:
+        return read_scrollbar(uniform_picture(observation.frame, observation.scales))
+
+    def quality(self, cell: Frame) -> int:
+        return classify_quality(cell)
+
+    def star_rating(self, cell: Frame) -> int:
+        return read_star_rating(cell)
 
     def at_rest(self, observation: Observation, rows: Sequence[BagRow], *, top: bool) -> bool:
         """Whether ``rows`` stand as they do with the list at its top, or at its end. A list in the
         middle can stand so by chance, and a short one never does at its end."""
         if not rows:
             return False
+        picture = uniform_picture(observation.frame, observation.scales)
+        sb = read_scrollbar(picture)
+        if sb.has_scrollbar and (sb.at_top if top else sb.at_bottom):
+            return True
         if top:
             return abs(rows[0].y - REST_TOP) <= REST_DELTA
-        height = uniform_picture(observation.frame, observation.scales).shape[0]
-        return abs(height - rows[-1].y - REST_FOOT) <= REST_DELTA
+        return abs(picture.shape[0] - rows[-1].y - REST_FOOT) <= REST_DELTA
 
     def count(self, cell: Frame, views: Sequence[Frame] = ()) -> int | None:
         """How many the cell says there are, or None when that is not certain. ``views``, other
@@ -414,6 +564,17 @@ class BagVision:
                 count = said[0]
         return count
 
+    @staticmethod
+    def _parse_badge(text: str) -> int | None:
+        if text == "99+":
+            return 99
+        base = shown_count(text)
+        if base is not None:
+            return base
+        if text.isdigit() and 100 <= int(text) <= 999:
+            return int(text)
+        return None
+
     def _number(self, cell: Frame) -> int | None:
         middle = CELL // 2
         near = digit_near(cell)
@@ -424,12 +585,13 @@ class BagVision:
         def read(roi: tuple[int, int, int, int]) -> tuple[str, float]:
             hits = self._ops.read(wide, roi, zoom=2.0, min_score=0.0)
             text = hits[0].text.strip() if hits else ""
-            return text, hits[0].score if text.isdigit() else 0.0
+            valid = text.isdigit() or text == "99+"
+            return text, hits[0].score if valid else 0.0
 
         number, score = read((middle + 18, middle + 16, 23, 18))
-        count = shown_count(number)
-        fits = looks_like(cell, number) if count is not None else None
-        if fits:
+        count = self._parse_badge(number)
+        fits = looks_like(cell, number) if count is not None and len(number) <= 2 else None
+        if fits is True:
             return count
         again, sure = read((middle + 16, middle + 14, 27, 22))
         if count is not None and fits is None and again == number and min(score, sure) >= CLEAR_NUMBER:

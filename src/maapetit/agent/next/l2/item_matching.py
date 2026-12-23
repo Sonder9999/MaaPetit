@@ -30,7 +30,17 @@ import numpy as np
 from maapetit.agent.img_types import Frame
 
 from .cooking_resources import LivingItems
-from .item_pictures import CELL, COMPARED, DISC_COLOURS, SHIMMER, ItemPicture, cell_disc, icon_picture
+from .item_pictures import (
+    CELL,
+    COMPARED,
+    DISC_COLOURS,
+    SHIMMER,
+    ExternalTabTemplates,
+    ItemPicture,
+    cell_disc,
+    extract_icon_feature,
+    icon_picture,
+)
 
 REACH = 4            # how far an item may stand from its picture's place, in pixels: hats stand 4 lower
 MIN_COMPARED = 600   # pixels
@@ -51,6 +61,76 @@ MISREAD = str.maketrans("国膨吡帯鬢", "围嘭嘭带鬓")
 # The list is in the default order when at most one in ``STRAY`` of the cells that are certain on
 # their own stands outside it, and there are enough of them to tell.
 MIN_ORDERED, STRAY = 8, 20
+_PLANTING_DETAIL_SUFFIXES = ("种子", "花苞", "花苗")
+_EXT_FALLBACK_SCORE = 0.85
+_EXT_SINGLE_MIN = 0.96
+_CARD_VALID_EXTRA = frozenset("·「」《》（）()-：:")
+
+
+def _score_external_subset(
+    dataset: ExternalTabTemplates,
+    cell_feat: tuple[Frame, Frame, Frame],
+    indices: Frame,
+) -> tuple[int, float, float] | None:
+    if len(indices) == 0:
+        return None
+    lab, hist, ctr = cell_feat
+    scores = np.clip(
+        0.55 * (dataset.lab_matrix[indices] @ lab)
+        + 0.25 * (dataset.hist_matrix[indices] @ hist)
+        + 0.20 * (dataset.center_matrix[indices] @ ctr),
+        -1.0,
+        1.0,
+    )
+    order = np.argsort(-scores)
+    top_idx = int(indices[int(order[0])])
+    top_score = float(scores[int(order[0])])
+    top_name = dataset.names[top_idx]
+    second_score = 0.0
+    for pos in order[1:]:
+        cand_idx = int(indices[int(pos)])
+        if dataset.names[cand_idx] != top_name:
+            second_score = float(scores[int(pos)])
+            break
+    return top_idx, top_score, second_score
+
+
+def match_external_icon(cell: Frame, dataset: ExternalTabTemplates) -> Match | None:
+    """Zero-click match of ``cell`` against an external BPP-format icon dataset."""
+    if dataset.empty:
+        return None
+    feat = extract_icon_feature(cell, normalized=False, core_mask=dataset.core_mask, ring_mask=dataset.ring_mask)
+    vecs = (feat.lab, feat.histogram, feat.center)
+    all_idx = np.arange(len(dataset.names))
+    q_idx = np.flatnonzero((dataset.qualities == feat.quality) | (dataset.qualities == 0))
+    best = _score_external_subset(dataset, vecs, q_idx)
+    if best is None or best[1] < _EXT_FALLBACK_SCORE:
+        unfiltered = _score_external_subset(dataset, vecs, all_idx)
+        if unfiltered is not None and (best is None or unfiltered[1] > best[1]):
+            best = unfiltered
+    if best is None:
+        return None
+    top_idx, score, second = best
+    name = dataset.names[top_idx]
+    margin = score - second
+    amb = bool(dataset.ambiguous[top_idx])
+    t_high = 0.98 if amb else 0.82
+    m_safe = 0.09 if amb else 0.06
+    if len(dataset.names) == 1:
+        t_high = max(_EXT_SINGLE_MIN, t_high)
+    needs_detail = dataset.tab_key == "planting" and name.endswith(_PLANTING_DETAIL_SUFFIXES)
+    sure = not needs_detail and score >= t_high and margin >= m_safe
+    return Match(name, score, margin, sure)
+
+
+def _clean_free_card_name(texts: Sequence[str]) -> str | None:
+    for text in texts:
+        cleaned = text.strip(" ·•.。:：")
+        if 2 <= len(cleaned) <= 40 and any(ch.isalpha() for ch in cleaned) and all(
+            ch.isalnum() or ch in _CARD_VALID_EXTRA for ch in cleaned
+        ):
+            return cleaned
+    return None
 
 
 @dataclass(frozen=True)
@@ -115,8 +195,15 @@ class ItemMatcher:
     the tab shows an item once, with a number, instead of once per piece."""
 
     def __init__(self, items: LivingItems, album: Mapping[str, ItemPicture],
-                 cells: Mapping[str, ItemPicture] = MappingProxyType({}), *, stacks: bool):
+                 cells: Mapping[str, ItemPicture] = MappingProxyType({}), *, stacks: bool,
+                 dataset: ExternalTabTemplates | None = None):
+        self._has_catalog = bool(items.names)
+        if not items.names and (album or cells):
+            known_names = tuple(dict.fromkeys((*album, *cells)))
+            known_q = np.array([(album.get(n) or cells[n]).quality or 0 for n in known_names], np.uint8)
+            items = LivingItems(known_names, known_q, (None,) * len(known_names), complete=False)
         self._items = items
+        self._dataset = dataset
         self._stacks = stacks
         self._min_score = MIN_SCORE if items.complete else MIN_UNPACKED
         self._min_placed = MIN_PLACED if items.complete else MIN_UNPACKED
@@ -137,6 +224,12 @@ class ItemMatcher:
         self._weight = self._shrink(COMPARED.astype(np.float32)).ravel()
         self._coarse: dict[int, tuple[Frame, Frame]] = {}
 
+    def match_external(self, cell: Frame) -> Match | None:
+        """Zero-click match using the optional external recognition dataset."""
+        if self._dataset is None or self._dataset.empty:
+            return None
+        return match_external_icon(cell, self._dataset)
+
     def _place_of(self, name: str, quality: int | None, album: Mapping[str, ItemPicture]) -> int | None:
         """The item an album name means: itself, without a stray letter at one end, or the only one
         of that quality that is one character away and was not read by its own name."""
@@ -154,6 +247,8 @@ class ItemMatcher:
         """The item the texts of a card name, when it has the quality ``cell`` shows. The name must be
         read in full, but for a stray letter at one end and characters OCR takes for each other:
         any other difference can be another item, new to the game."""
+        if not self._has_catalog:
+            return self._named_without_catalog(texts)
         quality = cell_disc(cell)[0]
         for text in texts:
             for read in (text, *(bare for bare, stray in _ends(text) if re.fullmatch(r"[0-9A-Za-z]", stray))):
@@ -162,6 +257,15 @@ class ItemMatcher:
                 if read in near or len(near) == 1:
                     return read if read in near else near[0]
         return None
+
+    def _named_without_catalog(self, texts: Sequence[str]) -> str | None:
+        if self._dataset is not None and not self._dataset.empty:
+            known = set(self._dataset.names)
+            for text in texts:
+                cleaned = text.strip(" ·•.。:：")
+                if cleaned in known:
+                    return cleaned
+        return _clean_free_card_name(texts)
 
     # ── one cell ────────────────────────────────────────────────────────
     @staticmethod
