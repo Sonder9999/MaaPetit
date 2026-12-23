@@ -625,4 +625,50 @@ class MinimapGotoAction(CustomAction):
         ).succeeded
 
 
-__all__ = ["MinimapGotoAction", "MinimapGotoResult", "run_minimap_goto"]
+class MinimapNavCoreBridge:
+    """Nav V2 bridge for minimap_goto unifying TerrainSnapshot, SessionObstacleOverlay, and PositionFix."""
+
+    def __init__(self, snapshot) -> None:
+        from ..navigation.nav_core import (
+            MotionProfile,
+            NavigationDigitalTwin,
+            PositionFixAdapter,
+            RoutePreRehearsalPlanner,
+            SessionObstacleOverlay,
+            build_nav_grid_from_terrain_snapshot,
+        )
+
+        self.grid = build_nav_grid_from_terrain_snapshot(snapshot)
+        self.profile = MotionProfile()
+        self.twin = NavigationDigitalTwin(self.grid, self.profile)
+        self.overlay = SessionObstacleOverlay(self.grid.metadata.key)
+        self.planner = RoutePreRehearsalPlanner(self.grid, self.overlay, self.profile)
+        self.fix_adapter = PositionFixAdapter()
+
+    def anchor_from_sync(self, sync_result, *, layer: int = 0):
+        fix = self.fix_adapter.fix_from_sync_result(sync_result, self.grid.metadata.key, layer=layer)
+        return self.twin.correct(fix) if fix is not None else None
+
+    def block_stalled_cell(self, col: int, row: int, *, now_ms: int, ttl_ms: int = 30_000) -> int:
+        from ..navigation.nav_core_types import BlockScope, CellId, Contact
+
+        contact = Contact(
+            hit=CellId(col, row, 0),
+            radius=1,
+            scope=BlockScope.SWEEP,
+            expires_at_ms=now_ms + ttl_ms,
+            evidence_id=f"minimap_stall:{now_ms}",
+        )
+        return self.overlay.add_contact(contact)
+
+    def plan_to_cell(self, goal_col: int, goal_row: int, *, now_ms: int = 0):
+        from ..navigation.nav_core_types import CellId, NavGoal, RouteRequest
+
+        req = RouteRequest(
+            start=self.twin.current,
+            goals=(NavGoal(cell=CellId(goal_col, goal_row, 0), tolerance_cells=1.0),),
+        )
+        return self.planner.plan(req, now_ms=now_ms)
+
+
+__all__ = ["MinimapGotoAction", "MinimapGotoResult", "MinimapNavCoreBridge", "run_minimap_goto"]

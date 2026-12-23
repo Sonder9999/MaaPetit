@@ -1789,3 +1789,31 @@ class InlandLakeFishingAction(CustomAction):
             maa_task_id=getattr(getattr(argv, "task_detail", None), "task_id", None),
         )
         return bool(result.succeeded)
+
+
+def build_inland_tour_snapshot(
+    snapshot,
+    start_col: int,
+    start_row: int,
+    *,
+    coverage_target: float = 0.90,
+) -> dict[str, Any]:
+    """Build a unified multi-lake patrol tour snapshot dict using Nav V2 LakeCoveragePlanner."""
+    from ..fishing_patrol import LakeCoveragePlanner, build_patrol_tour_snapshot
+    from ..navigation.nav_core_types import CellId
+
+    planner = LakeCoveragePlanner(coverage_target=coverage_target)
+    stands = planner.plan(snapshot, CellId(start_col, start_row, 0))
+    snap = build_patrol_tour_snapshot(stands=stands, mode="inland")
+    return snap.to_dict()
+
+
+def compute_inland_camera_micro_step(
+    world_dx_cells: float,
+    world_dy_cells: float,
+    camera_yaw_deg: float,
+):
+    """Compute a camera-frame micro-step adjustment avoiding RestoreView re-anchoring."""
+    from ..fishing_patrol import CameraStepAdjuster
+
+    return CameraStepAdjuster().compute_step(world_dx_cells, world_dy_cells, camera_yaw_deg)
