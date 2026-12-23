@@ -51,6 +51,20 @@ pub struct MinimapSyncedSettings {
     pub window_mode: Option<String>,
     #[serde(default)]
     pub allow_capture: Option<bool>,
+    #[serde(default)]
+    pub base_layer: Option<String>,
+    #[serde(default)]
+    pub auto_zoom_follow: Option<bool>,
+}
+
+/// 校验并规范化小地图底图模式（仅接受 `"cache"`、`"scan"` 或 `"fused"`）。
+pub fn normalize_base_layer(raw: &str) -> Result<String, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cache" => Ok("cache".to_string()),
+        "scan" => Ok("scan".to_string()),
+        "fused" => Ok("fused".to_string()),
+        other => Err(format!("不支持的小地图底图模式: {other}")),
+    }
 }
 
 /// 校验并规范化小地图窗口模式（仅接受 `"overlay"` 或 `"windowed"`）。
@@ -343,6 +357,11 @@ mod tests {
         assert_eq!(normalize_window_mode("overlay").unwrap(), "overlay");
         assert_eq!(normalize_window_mode(" WINDOWED ").unwrap(), "windowed");
         assert!(normalize_window_mode("popup").is_err());
+
+        assert_eq!(normalize_base_layer("cache").unwrap(), "cache");
+        assert_eq!(normalize_base_layer(" SCAN ").unwrap(), "scan");
+        assert_eq!(normalize_base_layer("fused").unwrap(), "fused");
+        assert!(normalize_base_layer("invalid").is_err());
 
         assert_eq!(validate_png_data_url("data:image/png;base64,iVBORw0KGgo=", 1024).unwrap(), "iVBORw0KGgo=");
         assert!(validate_png_data_url("data:image/jpeg;base64,AAAA", 1024).is_err());

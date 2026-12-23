@@ -20,6 +20,7 @@ import { AppTooltipProvider } from './components/ui/Tooltip';
 import '@fontsource-variable/noto-sans-sc';
 import { FishingOverlayApp } from './components/FishingOverlayApp';
 import MinimapOverlay from './windows/MinimapOverlay';
+import VisionOverlay from './windows/VisionOverlay';
 import { DebugOverlayApp } from './components/DebugOverlayApp';
 import { installTextTooltip } from './utils/textTooltip';
 import { installTabBarWheelScroll } from './utils/tabBarWheelScroll';
@@ -37,8 +38,9 @@ const windowParam = new URLSearchParams(window.location.search).get('window');
 const isFishingOverlay = windowParam === 'fishing-overlay';
 const isMinimapWindow = windowParam === 'minimap';
 const isDebugOverlay = windowParam === 'debug-overlay';
+const isVisionOverlay = windowParam === 'vision-overlay';
 
-const isBrowserMainEntry = !isTauri() && !isFishingOverlay && !isMinimapWindow && !isDebugOverlay;
+const isBrowserMainEntry = !isTauri() && !isFishingOverlay && !isMinimapWindow && !isDebugOverlay && !isVisionOverlay;
 
 function applyBrowserBootstrapTheme(): boolean {
   const saved = loadWebUIAppearance();
@@ -103,7 +105,7 @@ class MinimapErrorBoundary extends React.Component<
 if (isFishingOverlay) {
   document.documentElement.classList.add('maapetit-overlay-window');
   document.body.classList.add('maapetit-overlay-window');
-} else if (isMinimapWindow) {
+} else if (isMinimapWindow || isVisionOverlay) {
   document.documentElement.classList.add('minimap-transparent');
 } else if (!isDebugOverlay) {
   if (isTauri()) void restoreUiScale();
@@ -356,6 +358,8 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       </MinimapErrorBoundary>
     ) : isDebugOverlay ? (
       <DebugOverlayApp />
+    ) : isVisionOverlay ? (
+      <VisionOverlay />
     ) : (
       <AppTooltipProvider delayDuration={300}>
         <AppErrorBoundary>

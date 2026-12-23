@@ -4079,6 +4079,18 @@ export default {
     zSourceNavmesh: 'NavMesh',
     zSourceInferredTier: '지형 추정',
     zSourceNone: '알 수 없음',
+    layerSwitch: '지도 레이어 전환 (융합 / 캐시 지형 / 스캔 배경)',
+    layerFused: '융합',
+    layerCache: '캐시',
+    layerScan: '스캔',
+    autoZoomOn: '자동 줌 추적 끄기',
+    autoZoomOff: '자동 줌 추적 켜기',
+    fishingTourProgress: '낚시 포인트 {{current}}/{{total}}',
+    visionOverlayTitle: '화면 비전 오버레이',
+    visionOverlayHint: '게임 화면 위에 YOLO 감지 박스, 경로 웨이포인트 화살표, 가방 스캔 격자를 실시간 표시',
+    visionOverlayYolo: 'YOLO 감지 박스 표시',
+    visionOverlayNav: '경로 웨이포인트 안내 표시',
+    visionOverlayBackpack: '가방 스캔 격자 표시',
   },
   stats: {
     page: {

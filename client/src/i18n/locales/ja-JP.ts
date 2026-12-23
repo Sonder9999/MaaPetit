@@ -4091,6 +4091,18 @@ export default {
     zSourceNavmesh: 'NavMesh',
     zSourceInferredTier: '地形推定',
     zSourceNone: '不明',
+    layerSwitch: 'マップレイヤー切替（融合 / キャッシュ地形 / スキャン底図）',
+    layerFused: '融合',
+    layerCache: 'キャッシュ',
+    layerScan: 'スキャン',
+    autoZoomOn: '自動ズーム追従をオフ',
+    autoZoomOff: '自動ズーム追従をオン',
+    fishingTourProgress: '釣り場 {{current}}/{{total}}',
+    visionOverlayTitle: '画面ビジョンオーバーレイ',
+    visionOverlayHint: 'ゲーム画面上に YOLO 検出枠、経路ウェイポイント矢印、バッグスキャン枠をリアルタイム描画',
+    visionOverlayYolo: 'YOLO 検出枠を表示',
+    visionOverlayNav: '経路ウェイポイント案内を表示',
+    visionOverlayBackpack: 'バッグスキャン枠を表示',
   },
   stats: {
     page: {

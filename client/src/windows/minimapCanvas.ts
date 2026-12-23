@@ -1,5 +1,7 @@
 /** High-DPI Canvas 渲染器与屏幕 ↔ 世界坐标换算（纯函数，无 React 状态耦合）。 */
 import type {
+  MinimapBaseLayer,
+  MinimapFishingTour,
   MinimapOverrides,
   MinimapPose,
   MinimapTreeItem,
@@ -15,10 +17,13 @@ export interface MinimapRenderInput {
   cssH: number;
   dpr: number;
   panoImg: HTMLImageElement | null;
+  cacheImg?: HTMLImageElement | null;
+  baseLayer?: MinimapBaseLayer;
   worldW: number;
   worldH: number;
   viewMode: MinimapViewMode;
   zoom: number;
+  autoZoomFollow?: boolean;
   displayPose: MinimapPose | null;
   trees: MinimapTreeItem[];
   overrides: MinimapOverrides;
@@ -26,11 +31,12 @@ export interface MinimapRenderInput {
   remainingRouteIds: string[];
   currentTargetId: string | null;
   targetPoint?: [number, number] | null;
+  fishingTour?: MinimapFishingTour | null;
   draftRect: { kind: 'include' | 'exclude'; rect: RectTuple } | null;
   pulsePhase: number;
 }
 
-/** 计算正北局部跟随或全岛自适应总览的仿射视口参数。 */
+/** 计算正北局部跟随或全岛自适应总览的仿射视口参数（支持自动缩放跟随）。 */
 export function computeViewportTransform(
   cssW: number,
   cssH: number,
@@ -39,6 +45,8 @@ export function computeViewportTransform(
   viewMode: MinimapViewMode,
   zoom: number,
   pose: MinimapPose | null,
+  autoZoomFollow = false,
+  focusTarget?: [number, number] | null,
 ): ViewportTransform {
   const safeW = Math.max(1, worldW);
   const safeH = Math.max(1, worldH);
@@ -56,7 +64,20 @@ export function computeViewportTransform(
   }
 
   const clampedZoom = Math.max(0.75, Math.min(3.0, zoom));
-  const scale = Math.max(baseFit, baseFit * clampedZoom * 1.45);
+  let scale = Math.max(baseFit, baseFit * clampedZoom * 1.45);
+  if (autoZoomFollow && focusTarget) {
+    const dx = Math.abs(focusTarget[0] - pose.x);
+    const dy = Math.abs(focusTarget[1] - pose.y);
+    const dist = Math.hypot(dx, dy);
+    if (dist > 4) {
+      const spanX = Math.max(48, dx * 2.5 + 32);
+      const spanY = Math.max(48, dy * 2.5 + 32);
+      const desiredScale = Math.min((cssW - 24) / spanX, (cssH - 24) / spanY);
+      const minScale = baseFit * 0.95;
+      const maxScale = baseFit * 3.0 * 1.45;
+      scale = Math.max(minScale, Math.min(maxScale, desiredScale));
+    }
+  }
   return {
     scale,
     offsetX: cssW * 0.5 - pose.x * scale,
@@ -348,26 +369,245 @@ function drawTargetPin(
   ctx.restore();
 }
 
+function drawBaseLayer(
+  ctx: CanvasRenderingContext2D,
+  vp: ViewportTransform,
+  baseLayer: MinimapBaseLayer,
+  panoImg: HTMLImageElement | null,
+  cacheImg: HTMLImageElement | null,
+): void {
+  const hasPano = Boolean(panoImg && panoImg.complete && panoImg.naturalWidth > 0);
+  const hasCache = Boolean(cacheImg && cacheImg.complete && cacheImg.naturalWidth > 0);
+  const dw = vp.worldW * vp.scale;
+  const dh = vp.worldH * vp.scale;
+
+  if (baseLayer === 'scan') {
+    if (hasPano && panoImg) {
+      ctx.drawImage(panoImg, vp.offsetX, vp.offsetY, dw, dh);
+      return;
+    }
+    if (hasCache && cacheImg) {
+      ctx.drawImage(cacheImg, vp.offsetX, vp.offsetY, dw, dh);
+      return;
+    }
+  } else if (baseLayer === 'cache') {
+    if (hasCache && cacheImg) {
+      ctx.drawImage(cacheImg, vp.offsetX, vp.offsetY, dw, dh);
+      return;
+    }
+    if (hasPano && panoImg) {
+      ctx.drawImage(panoImg, vp.offsetX, vp.offsetY, dw, dh);
+      return;
+    }
+  } else {
+    if (hasPano && panoImg && hasCache && cacheImg) {
+      ctx.drawImage(panoImg, vp.offsetX, vp.offsetY, dw, dh);
+      ctx.save();
+      ctx.globalAlpha = 0.56;
+      ctx.drawImage(cacheImg, vp.offsetX, vp.offsetY, dw, dh);
+      ctx.restore();
+      return;
+    }
+    if (hasPano && panoImg) {
+      ctx.drawImage(panoImg, vp.offsetX, vp.offsetY, dw, dh);
+      return;
+    }
+    if (hasCache && cacheImg) {
+      ctx.drawImage(cacheImg, vp.offsetX, vp.offsetY, dw, dh);
+      return;
+    }
+  }
+
+  ctx.fillStyle = 'rgba(30, 41, 59, 0.55)';
+  ctx.fillRect(vp.offsetX, vp.offsetY, dw, dh);
+}
+
+function drawFishingTour(
+  ctx: CanvasRenderingContext2D,
+  tour: MinimapFishingTour,
+  pose: MinimapPose | null,
+  vp: ViewportTransform,
+  pulsePhase: number,
+): void {
+  const points = tour.tour_points;
+  if (!Array.isArray(points) || points.length === 0) return;
+
+  const visitedSet = new Set<number>(tour.visited_indices ?? []);
+  const currentIdx = typeof tour.current_index === 'number' ? tour.current_index : -1;
+
+  ctx.save();
+  // 预编译环路虚线
+  if (points.length >= 2) {
+    ctx.setLineDash([5, 4]);
+    ctx.strokeStyle = 'rgba(45, 212, 191, 0.55)';
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    points.forEach((pt, idx) => {
+      const [sx, sy] = worldToScreen(pt.x, pt.y, vp);
+      if (idx === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    });
+    if (points.length >= 3) {
+      const [fx, fy] = worldToScreen(points[0].x, points[0].y, vp);
+      ctx.lineTo(fx, fy);
+    }
+    ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  // 当前航段高亮（从玩家位置或前序点指向当前钓点）
+  if (currentIdx >= 0 && currentIdx < points.length) {
+    const curPt = points[currentIdx];
+    const [tx, ty] = worldToScreen(curPt.x, curPt.y, vp);
+    const [ox, oy] = pose
+      ? worldToScreen(pose.x, pose.y, vp)
+      : worldToScreen(
+          points[(currentIdx - 1 + points.length) % points.length].x,
+          points[(currentIdx - 1 + points.length) % points.length].y,
+          vp,
+        );
+    ctx.strokeStyle = 'rgba(56, 189, 248, 0.92)';
+    ctx.lineWidth = 2.2;
+    ctx.beginPath();
+    ctx.moveTo(ox, oy);
+    ctx.lineTo(tx, ty);
+    ctx.stroke();
+  }
+
+  // 实时航向扇区（FOV 视野锥）
+  if (pose) {
+    const heading =
+      typeof tour.heading_deg === 'number' && Number.isFinite(tour.heading_deg)
+        ? tour.heading_deg
+        : pose.yaw_known !== false
+          ? pose.yaw_deg
+          : null;
+    if (heading !== null) {
+      const [px, py] = worldToScreen(pose.x, pose.y, vp);
+      const radCenter = ((heading - 90) * Math.PI) / 180;
+      const halfFov = (30 * Math.PI) / 180;
+      const radius = Math.max(22, Math.min(54, 24 + vp.scale * 14));
+      ctx.beginPath();
+      ctx.moveTo(px, py);
+      ctx.arc(px, py, radius, radCenter - halfFov, radCenter + halfFov);
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(56, 189, 248, 0.16)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.45)';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+    }
+  }
+
+  // 各钓点编号与状态标记
+  for (let i = 0; i < points.length; i += 1) {
+    const pt = points[i];
+    const [sx, sy] = worldToScreen(pt.x, pt.y, vp);
+    const isCurrent = i === currentIdx || pt.status === 'current';
+    const isVisited = visitedSet.has(i) || pt.status === 'visited';
+    const isSkipped = pt.status === 'skipped';
+    const isBlocked = pt.status === 'unreachable' || pt.status === 'blacklisted';
+
+    // 钓点朝向/扫视扇区预览
+    if (typeof pt.yaw_deg === 'number' && Number.isFinite(pt.yaw_deg)) {
+      const rad = ((pt.yaw_deg - 90) * Math.PI) / 180;
+      if (typeof pt.sweep_deg === 'number' && pt.sweep_deg > 0) {
+        const halfSweep = (Math.min(160, pt.sweep_deg) * 0.5 * Math.PI) / 180;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.arc(sx, sy, 15, rad - halfSweep, rad + halfSweep);
+        ctx.closePath();
+        ctx.fillStyle = isCurrent ? 'rgba(250, 204, 21, 0.20)' : 'rgba(45, 212, 191, 0.12)';
+        ctx.fill();
+      }
+      ctx.strokeStyle = isCurrent ? '#fde047' : 'rgba(45, 212, 191, 0.78)';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx + Math.cos(rad) * 13, sy + Math.sin(rad) * 13);
+      ctx.stroke();
+    }
+
+    const r = isCurrent ? 8.2 : 6.8;
+    if (isCurrent) {
+      const pr = r + 3.2 + Math.sin(pulsePhase * 1.3) * 2.2;
+      ctx.beginPath();
+      ctx.arc(sx, sy, pr, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.92)';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    if (isCurrent) {
+      ctx.fillStyle = '#facc15';
+      ctx.strokeStyle = '#0f172a';
+    } else if (isVisited) {
+      ctx.fillStyle = 'rgba(16, 185, 129, 0.72)';
+      ctx.strokeStyle = '#dcfce7';
+    } else if (isBlocked) {
+      ctx.fillStyle = 'rgba(239, 68, 68, 0.80)';
+      ctx.strokeStyle = '#fee2e2';
+    } else if (isSkipped) {
+      ctx.fillStyle = 'rgba(100, 116, 139, 0.75)';
+      ctx.strokeStyle = '#cbd5e1';
+    } else {
+      ctx.fillStyle = 'rgba(14, 165, 233, 0.88)';
+      ctx.strokeStyle = '#e0f2fe';
+    }
+    ctx.fill();
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+
+    ctx.fillStyle = isCurrent ? '#0f172a' : '#ffffff';
+    ctx.font = 'bold 8.5px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const label = pt.label && pt.label.length <= 3 ? pt.label : String(i + 1);
+    ctx.fillText(label, sx, sy + 0.5);
+  }
+
+  // 当前钓鱼巡逻目标点
+  if (tour.target_xy && tour.target_xy.length >= 2) {
+    drawTargetPin(ctx, [tour.target_xy[0], tour.target_xy[1]], vp, pulsePhase);
+  }
+  ctx.restore();
+}
+
 /** 渲染单帧悬浮小地图并返回当前视口变换（供点击/框选命中测试复用）。 */
 export function renderMinimapCanvas(input: MinimapRenderInput): ViewportTransform {
   const {
-    ctx, cssW, cssH, dpr, panoImg, worldW, worldH, viewMode, zoom,
+    ctx, cssW, cssH, dpr, panoImg, cacheImg = null, baseLayer = 'fused',
+    worldW, worldH, viewMode, zoom, autoZoomFollow = false,
     displayPose, trees, overrides, currentPath, remainingRouteIds,
-    currentTargetId, targetPoint, draftRect, pulsePhase,
+    currentTargetId, targetPoint, fishingTour = null, draftRect, pulsePhase,
   } = input;
 
   ctx.save();
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   ctx.clearRect(0, 0, cssW, cssH);
 
-  const vp = computeViewportTransform(cssW, cssH, worldW, worldH, viewMode, zoom, displayPose);
+  const focusTarget: [number, number] | null =
+    (fishingTour?.target_xy && fishingTour.target_xy.length >= 2
+      ? [fishingTour.target_xy[0], fishingTour.target_xy[1]]
+      : null) ??
+    targetPoint ??
+    (currentPath.length > 0 ? [currentPath[currentPath.length - 1].x, currentPath[currentPath.length - 1].y] : null);
 
-  if (panoImg && panoImg.complete && panoImg.naturalWidth > 0) {
-    ctx.drawImage(panoImg, vp.offsetX, vp.offsetY, vp.worldW * vp.scale, vp.worldH * vp.scale);
-  } else {
-    ctx.fillStyle = 'rgba(30, 41, 59, 0.55)';
-    ctx.fillRect(vp.offsetX, vp.offsetY, vp.worldW * vp.scale, vp.worldH * vp.scale);
-  }
+  const vp = computeViewportTransform(
+    cssW,
+    cssH,
+    worldW,
+    worldH,
+    viewMode,
+    zoom,
+    displayPose,
+    autoZoomFollow,
+    focusTarget,
+  );
+
+  drawBaseLayer(ctx, vp, baseLayer, panoImg, cacheImg);
 
   for (const r of overrides.include_rects) drawHatchRect(ctx, r, vp, 'include');
   for (const r of overrides.exclude_rects) drawHatchRect(ctx, r, vp, 'exclude');
@@ -438,6 +678,10 @@ export function renderMinimapCanvas(input: MinimapRenderInput): ViewportTransfor
 
   if (targetPoint) {
     drawTargetPin(ctx, targetPoint, vp, pulsePhase);
+  }
+
+  if (fishingTour) {
+    drawFishingTour(ctx, fishingTour, displayPose, vp, pulsePhase);
   }
 
   if (displayPose) {

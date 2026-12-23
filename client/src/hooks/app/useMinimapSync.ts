@@ -31,6 +31,8 @@ export function useMinimapSync(bindings: AppBindings) {
         language: resolvedMinimapLang,
         windowMode: minimapSettings.windowMode ?? 'overlay',
         allowCapture: minimapSettings.allowCapture ?? false,
+        baseLayer: minimapSettings.baseLayer ?? 'fused',
+        autoZoomFollow: minimapSettings.autoZoomFollow ?? true,
       },
       broadcast,
     }).catch(() => {});
@@ -45,6 +47,8 @@ export function useMinimapSync(bindings: AppBindings) {
     minimapSettings.zoom,
     minimapSettings.windowMode,
     minimapSettings.allowCapture,
+    minimapSettings.baseLayer,
+    minimapSettings.autoZoomFollow,
     resolvedMinimapLang,
   ]);
 
@@ -58,7 +62,7 @@ export function useMinimapSync(bindings: AppBindings) {
         if (!alive || !event.payload || typeof event.payload !== 'object') return;
         const cur = useAppStore.getState().minimapSettings;
         const diff: Record<string, unknown> = {};
-        for (const key of ['x', 'y', 'width', 'height', 'opacity', 'viewMode', 'zoom', 'windowMode', 'allowCapture'] as const) {
+        for (const key of ['x', 'y', 'width', 'height', 'opacity', 'viewMode', 'zoom', 'windowMode', 'allowCapture', 'baseLayer', 'autoZoomFollow'] as const) {
           const val = event.payload[key];
           if (val === undefined) continue;
           if (cur[key] !== val) diff[key] = val;

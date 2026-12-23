@@ -7,7 +7,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { emitTo, listen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { subscribeDevicePixelRatioChange } from '@/utils/overlaySizing';
-import { AppWindow, Camera, Compass, Eye, Layers, Lock, Maximize2, MousePointerClick, Navigation, Shield, SquareDashed, SquareX, Trash2, X } from 'lucide-react';
+import { AppWindow, Camera, Compass, Eye, Focus, Layers, Lock, Map as MapIcon, Maximize2, MousePointerClick, Navigation, Shield, SquareDashed, SquareX, Trash2, X } from 'lucide-react';
 import { pickTreeAtScreen, renderMinimapCanvas, screenToWorld } from './minimapCanvas';
 import { formatMinimapPoseDisplay } from './minimapPoseFormat';
 import { resolveMinimapStatus } from './minimapStatus';
@@ -15,6 +15,7 @@ import {
   DEFAULT_MINIMAP_SETTINGS,
   EMPTY_OVERRIDES,
   type IslandSummary,
+  type MinimapBaseLayer,
   type MinimapEditTool,
   type MinimapOverrides,
   type MinimapOverridesPatch,
@@ -65,6 +66,8 @@ export const MinimapOverlay: React.FC = () => {
   const [zoom, setZoom] = useState<number>(stored.zoom ?? DEFAULT_MINIMAP_SETTINGS.zoom);
   const [windowMode, setWindowMode] = useState<MinimapWindowMode>(stored.windowMode ?? DEFAULT_MINIMAP_SETTINGS.windowMode);
   const [allowCapture, setAllowCapture] = useState<boolean>(stored.allowCapture ?? DEFAULT_MINIMAP_SETTINGS.allowCapture);
+  const [baseLayer, setBaseLayer] = useState<MinimapBaseLayer>(stored.baseLayer ?? DEFAULT_MINIMAP_SETTINGS.baseLayer ?? 'fused');
+  const [autoZoomFollow, setAutoZoomFollow] = useState<boolean>(stored.autoZoomFollow ?? DEFAULT_MINIMAP_SETTINGS.autoZoomFollow ?? true);
   const [captureNotice, setCaptureNotice] = useState<string>('');
   const noticeTimerRef = useRef<number | null>(null);
 
@@ -81,11 +84,14 @@ export const MinimapOverlay: React.FC = () => {
   const requestDrawRef = useRef<(() => void) | null>(null);
   const vpRef = useRef<ViewportTransform>({ scale: 1, offsetX: 0, offsetY: 0, worldW: 1, worldH: 1 });
   const imgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const cacheLayerImgCacheRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const [panoImg, setPanoImg] = useState<HTMLImageElement | null>(null);
+  const [cacheImg, setCacheImg] = useState<HTMLImageElement | null>(null);
   const panoImgRef = useRef<HTMLImageElement | null>(null);
   panoImgRef.current = panoImg;
   const [panoReloadTick, setPanoReloadTick] = useState(0);
   const lastReadyMsRef = useRef<number | null>(null);
+  const lastReanchoredSeqRef = useRef<number>(0);
   const lastDimReloadKeyRef = useRef<string>('');
   const lastSnapIslandRef = useRef<string>('');
   const lastReadyStatusKeyRef = useRef<string>('');
@@ -150,6 +156,14 @@ export const MinimapOverlay: React.FC = () => {
       if (typeof cfg.allowCapture === 'boolean') {
         const nextAc = cfg.allowCapture;
         setAllowCapture((prev) => (prev !== nextAc ? nextAc : prev));
+      }
+      if (cfg.baseLayer === 'fused' || cfg.baseLayer === 'cache' || cfg.baseLayer === 'scan') {
+        const nextLayer = cfg.baseLayer;
+        setBaseLayer((prev) => (prev !== nextLayer ? nextLayer : prev));
+      }
+      if (typeof cfg.autoZoomFollow === 'boolean') {
+        const nextAz = cfg.autoZoomFollow;
+        setAutoZoomFollow((prev) => (prev !== nextAz ? nextAz : prev));
       }
       const lang = typeof cfg.language === 'string' ? cfg.language.trim() : '';
       if (lang && i18nRef.current.resolvedLanguage !== lang && i18nRef.current.language !== lang) {
@@ -294,10 +308,21 @@ export const MinimapOverlay: React.FC = () => {
     lastDimReloadKeyRef.current = '';
   }, [activeIslandId]);
 
-  // 同岛重建底图（phase="ready" 时间戳更新）或快照画布尺寸与内存底图不一致时，主动清缓存并重载底图/树点/岛屿列表。
+  // 同岛重建底图（phase="ready" 时间戳更新）、地图重锚定（reanchored_seq 递增）或尺寸不一致时，主动清缓存并重载。
   useEffect(() => {
     if (!snapshot || !activeIslandId || snapshot.island_id !== activeIslandId) return;
     const curImg = panoImgRef.current;
+    const nextReanchor = Math.max(
+      typeof snapshot.reanchored_seq === 'number' ? snapshot.reanchored_seq : 0,
+      typeof snapshot.fishing_tour?.reanchored_seq === 'number' ? snapshot.fishing_tour.reanchored_seq : 0,
+    );
+    const reanchored = nextReanchor > lastReanchoredSeqRef.current;
+    if (reanchored) {
+      lastReanchoredSeqRef.current = nextReanchor;
+      if (snapshot.pose) {
+        smoothPoseRef.current = { ...snapshot.pose };
+      }
+    }
     const readyUpdated = snapshot.phase === 'ready' && snapshot.updated_at_ms !== lastReadyMsRef.current;
     const hadPrevReady = lastReadyMsRef.current !== null;
     if (readyUpdated) {
@@ -309,16 +334,18 @@ export const MinimapOverlay: React.FC = () => {
       curImg && dimKey && curImg.naturalHeight > 0 && snapshot.pano_h > 0
       && Math.abs(curImg.naturalWidth / curImg.naturalHeight - snapshot.pano_w / snapshot.pano_h) > 0.03,
     );
-    // 同一目标尺寸仅触发一次重载（底图预览 pano_preview.jpg 为降采样等比图，仅在宽高比真正改变或 ready 更新时清缓存重载）。
+    // 同一目标尺寸仅触发一次重载（底图预览 pano_preview.jpg 为降采样等比图，仅在宽高比真正改变、重锚定或 ready 更新时清缓存重载）。
     const shouldDimReload = aspectMismatch && lastDimReloadKeyRef.current !== dimKey;
-    const shouldReload = shouldDimReload || (readyUpdated && (hadPrevReady || imgCacheRef.current.has(activeIslandId) || curImg !== null));
+    const shouldReload = reanchored || shouldDimReload || (readyUpdated && (hadPrevReady || imgCacheRef.current.has(activeIslandId) || curImg !== null));
     if (!shouldReload) return;
     if (shouldDimReload) {
       lastDimReloadKeyRef.current = dimKey;
     }
     let alive = true;
     imgCacheRef.current.delete(activeIslandId);
+    cacheLayerImgCacheRef.current.delete(activeIslandId);
     setPanoImg(null);
+    setCacheImg(null);
     setPanoReloadTick((t) => t + 1);
     void invoke<IslandSummary[]>('list_cached_islands')
       .then((list) => { if (alive) setIslands(list); })
@@ -326,10 +353,11 @@ export const MinimapOverlay: React.FC = () => {
     return () => { alive = false; };
   }, [snapshot, activeIslandId]);
 
-  // 按 island_id 缓存加载底图、overrides 与空闲树点清单。
+  // 按 island_id 缓存加载扫描底图、缓存地形层、overrides 与空闲树点清单。
   useEffect(() => {
     if (!activeIslandId) {
       setPanoImg(null);
+      setCacheImg(null);
       setPreviewTrees([]);
       setOverrides(EMPTY_OVERRIDES);
       return;
@@ -350,6 +378,23 @@ export const MinimapOverlay: React.FC = () => {
           img.src = dataUrl;
         })
         .catch(() => { if (alive) setPanoImg(null); });
+    }
+
+    const cachedTerrain = cacheLayerImgCacheRef.current.get(activeIslandId);
+    if (cachedTerrain) {
+      setCacheImg(cachedTerrain);
+    } else {
+      void invoke<string>('get_minimap_layer_data_url', { islandId: activeIslandId, layer: 'cache' })
+        .then((dataUrl) => {
+          if (!alive) return;
+          const img = new Image();
+          img.onload = () => {
+            cacheLayerImgCacheRef.current.set(activeIslandId, img);
+            if (alive) setCacheImg(img);
+          };
+          img.src = dataUrl;
+        })
+        .catch(() => { if (alive) setCacheImg(null); });
     }
 
     void invoke<MinimapOverrides>('get_minimap_overrides', { islandId: activeIslandId })
@@ -439,13 +484,15 @@ export const MinimapOverlay: React.FC = () => {
         const ctx = canvas.getContext('2d');
         if (ctx) {
           vpRef.current = renderMinimapCanvas({
-            ctx, cssW, cssH, dpr, panoImg: drawImg, worldW, worldH, viewMode, zoom,
+            ctx, cssW, cssH, dpr, panoImg: drawImg, cacheImg, baseLayer, worldW, worldH, viewMode, zoom,
+            autoZoomFollow,
             displayPose: snapshot?.active ? smoothPoseRef.current : null,
             trees, overrides,
             currentPath: snapshot?.active ? snapshot.current_path : [],
             remainingRouteIds: snapshot?.active ? snapshot.remaining_route_ids : [],
             currentTargetId: snapshot?.active ? snapshot.current_target_id : null,
             targetPoint: liveTarget,
+            fishingTour: snapshot?.active ? (snapshot.fishing_tour ?? null) : null,
             draftRect,
             pulsePhase: ts * 0.006,
           });
@@ -459,7 +506,7 @@ export const MinimapOverlay: React.FC = () => {
       requestDrawRef.current = null;
       cancel();
     };
-  }, [panoImg, snapshot, activeIslandId, activeIslandMeta, viewMode, zoom, trees, overrides, draftRect, pendingTarget]);
+  }, [panoImg, cacheImg, baseLayer, autoZoomFollow, snapshot, activeIslandId, activeIslandMeta, viewMode, zoom, trees, overrides, draftRect, pendingTarget]);
 
   // 工具栏显隐也会改变画布的可用高度；避免在每次任务快照到达时重绑监听。
   useEffect(() => {
@@ -628,6 +675,34 @@ export const MinimapOverlay: React.FC = () => {
     syncPrefsToMain({ viewMode: next });
   };
 
+  const cycleBaseLayer = () => {
+    const order: MinimapBaseLayer[] = ['fused', 'cache', 'scan'];
+    const idx = order.indexOf(baseLayer);
+    const next = order[(idx + 1) % order.length];
+    setBaseLayer(next);
+    syncPrefsToMain({ baseLayer: next });
+  };
+
+  const toggleAutoZoomFollow = () => {
+    const next = !autoZoomFollow;
+    setAutoZoomFollow(next);
+    syncPrefsToMain({ autoZoomFollow: next });
+  };
+
+  const baseLayerLabel =
+    baseLayer === 'cache'
+      ? t('minimap.layerCache')
+      : baseLayer === 'scan'
+        ? t('minimap.layerScan')
+        : t('minimap.layerFused');
+
+  const activeFishingTour = snapshot?.active ? (snapshot.fishing_tour ?? null) : null;
+  const fishingTourTotal = activeFishingTour?.tour_points?.length ?? 0;
+  const fishingTourCurrent =
+    fishingTourTotal > 0 && typeof activeFishingTour?.current_index === 'number'
+      ? Math.max(1, Math.min(fishingTourTotal, activeFishingTour.current_index + 1))
+      : 0;
+
   const done = snapshot?.progress?.done ?? 0;
   const total = snapshot?.active ? (snapshot.progress?.total ?? trees.length) : trees.length;
   const statusLabel = resolveMinimapStatus(
@@ -694,6 +769,21 @@ export const MinimapOverlay: React.FC = () => {
             data-mp-tooltip="" aria-label={viewMode === 'follow' ? t('minimap.viewOverview') : t('minimap.viewFollow')}
           >
             {viewMode === 'follow' ? <Maximize2 className="w-3 h-3" /> : <Compass className="w-3 h-3" />}
+          </button>
+          <button
+            onClick={cycleBaseLayer}
+            className="flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[10px]"
+            data-mp-tooltip="" aria-label={t('minimap.layerSwitch')}
+          >
+            <MapIcon className="w-3 h-3" />
+            <span>{baseLayerLabel}</span>
+          </button>
+          <button
+            onClick={toggleAutoZoomFollow}
+            className={`p-1 rounded ${autoZoomFollow ? 'bg-teal-500 text-slate-950' : 'bg-slate-800 hover:bg-slate-700'}`}
+            data-mp-tooltip="" aria-label={autoZoomFollow ? t('minimap.autoZoomOn') : t('minimap.autoZoomOff')}
+          >
+            <Focus className="w-3 h-3" />
           </button>
           <button
             onClick={() => setTool('navigate')}
@@ -826,9 +916,16 @@ export const MinimapOverlay: React.FC = () => {
         </div>
       )}
 
-      <div className="flex items-center justify-between gap-2 px-2 py-0.5 bg-slate-950/75 text-[10px] leading-tight shrink-0">
-        <span className="font-mono font-semibold text-amber-300">{done}/{total}</span>
+      <div className="flex items-center justify-between gap-1.5 px-2 py-0.5 bg-slate-950/75 text-[10px] leading-tight shrink-0">
+        <span className="font-mono font-semibold text-amber-300">
+          {fishingTourTotal > 0
+            ? t('minimap.fishingTourProgress', { current: fishingTourCurrent, total: fishingTourTotal })
+            : `${done}/${total}`}
+        </span>
         <span className="truncate text-slate-200/90 flex-1">{statusLabel}</span>
+        <span className="px-1 rounded bg-slate-800/90 text-teal-200">
+          {baseLayerLabel}
+        </span>
         <span className="px-1 rounded bg-slate-700/80 text-slate-100 uppercase">
           {viewMode === 'follow' ? t('minimap.badgeFollow') : t('minimap.badgeOverview')}
         </span>

@@ -15,8 +15,10 @@ Design principles:
 """
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime
 import json
 import os
@@ -34,6 +36,7 @@ ENDPOINT_FILENAME = "debug_hud_endpoint.json"
 _ENDPOINT_RECHECK_S = 1.0
 _DEFAULT_MIN_INTERVAL_S = 0.07
 _MAX_UDP_BYTES = 7500
+_MAX_BUS_UDP_BYTES = 60000
 MAX_LOG_MESSAGE_CHARS = 1200
 
 _LOCK = Lock()
@@ -128,7 +131,12 @@ def _next_seq() -> int:
         return _SEQ
 
 
-def _send_packet(payload: dict[str, Any], *, root: Path | None = None) -> bool:
+def _send_packet(
+    payload: dict[str, Any],
+    *,
+    root: Path | None = None,
+    max_bytes: int = _MAX_UDP_BYTES,
+) -> bool:
     target = _resolve_endpoint(root)
     if target is None:
         return False
@@ -137,7 +145,7 @@ def _send_packet(payload: dict[str, Any], *, root: Path | None = None) -> bool:
         return False
     try:
         raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        if len(raw) > _MAX_UDP_BYTES:
+        if len(raw) > max_bytes:
             # Truncate message/detail gracefully rather than failing sendto.
             trimmed = dict(payload)
             if isinstance(trimmed.get("message"), str):
@@ -146,7 +154,7 @@ def _send_packet(payload: dict[str, Any], *, root: Path | None = None) -> bool:
                 trimmed["detail"] = trimmed["detail"][:300]
             trimmed.pop("extra", None)
             raw = json.dumps(trimmed, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-            if len(raw) > _MAX_UDP_BYTES:
+            if len(raw) > max_bytes:
                 return False
         sock.sendto(raw, target)
         return True
@@ -489,3 +497,189 @@ def emit_log(
         return _send_packet(payload, root=eff_root)
     except Exception:
         return False
+
+
+@dataclass(frozen=True, slots=True)
+class VisionFramePayload:
+    """In-game vision overlay frame aligned 1:1 with frontend VisionOverlayFrame."""
+
+    source_w: int = 1920
+    source_h: int = 1080
+    ttl_ms: int = 2000
+    clear: bool = False
+    headline: str = ""
+    status: str = ""
+    boxes: tuple[dict[str, Any], ...] | list[dict[str, Any]] = field(default_factory=tuple)
+    waypoint: dict[str, Any] | None = None
+    backpack_slots: tuple[dict[str, Any], ...] | list[dict[str, Any]] = field(default_factory=tuple)
+    backpack_summary: str = ""
+
+
+def _sanitize_box(box: Mapping[str, Any], *, scale_w: float = 1.0, scale_h: float = 1.0) -> dict[str, Any] | None:
+    try:
+        x = float(box["x"])
+        y = float(box["y"])
+        w = float(box["w"])
+        h = float(box["h"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    if not (w > 0.0 and h > 0.0):
+        return None
+    if box.get("normalized"):
+        x *= scale_w
+        y *= scale_h
+        w *= scale_w
+        h *= scale_h
+    out: dict[str, Any] = {
+        "x": round(x, 2),
+        "y": round(y, 2),
+        "w": round(w, 2),
+        "h": round(h, 2),
+    }
+    if box.get("category") is not None:
+        out["category"] = str(box["category"])[:32]
+    if box.get("label") is not None:
+        out["label"] = str(box["label"])[:64]
+    if box.get("color") is not None:
+        out["color"] = str(box["color"])[:16]
+    if box.get("score") is not None:
+        out["score"] = round(float(box["score"]), 3)
+    if box.get("dashed"):
+        out["dashed"] = True
+    return out
+
+
+def _sanitize_backpack_slot(
+    slot: Mapping[str, Any],
+    *,
+    scale_w: float = 1.0,
+    scale_h: float = 1.0,
+) -> dict[str, Any] | None:
+    base = _sanitize_box(slot, scale_w=scale_w, scale_h=scale_h)
+    if base is None:
+        return None
+    idx_val = slot.get("index", slot.get("slot_index"))
+    if idx_val is not None:
+        base["index"] = int(idx_val)
+    name_val = slot.get("name", slot.get("label"))
+    if name_val is not None:
+        base["name"] = str(name_val)[:64]
+    if slot.get("state") is not None:
+        base["state"] = str(slot["state"])[:24]
+    conf_val = slot.get("confidence", slot.get("score"))
+    if conf_val is not None:
+        base["confidence"] = round(float(conf_val), 3)
+    return base
+
+
+def _sanitize_waypoint(wp: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    if wp is None:
+        return None
+    try:
+        tx = float(wp["target_x"])
+        ty = float(wp["target_y"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    out: dict[str, Any] = {"target_x": round(tx, 2), "target_y": round(ty, 2)}
+    if wp.get("origin_x") is not None and wp.get("origin_y") is not None:
+        out["origin_x"] = round(float(wp["origin_x"]), 2)
+        out["origin_y"] = round(float(wp["origin_y"]), 2)
+    if wp.get("label") is not None:
+        out["label"] = str(wp["label"])[:64]
+    if wp.get("distance") is not None:
+        out["distance"] = round(float(wp["distance"]), 2)
+    if wp.get("collision_warning"):
+        out["collision_warning"] = True
+    if wp.get("warning_text") is not None:
+        out["warning_text"] = str(wp["warning_text"])[:64]
+    return out
+
+
+def emit_minimap_state(
+    payload: dict[str, Any],
+    *,
+    root: Path | None = None,
+) -> bool:
+    """Push a minimap snapshot packet over the unified loopback UDP bus."""
+    if not is_active(root):
+        return False
+    envelope: dict[str, Any] = {
+        "v": SCHEMA_VERSION,
+        "kind": "minimap",
+        "seq": _next_seq(),
+        "pid": os.getpid(),
+        "payload": payload,
+    }
+    if _send_packet(envelope, root=root, max_bytes=_MAX_BUS_UDP_BYTES):
+        return True
+    # Graceful fallback for very large islands: drop static tree list over UDP
+    # (the overlay already loads static trees from objects.json) and retry once.
+    if isinstance(payload.get("trees"), list) and len(payload["trees"]) > 64:
+        compact = dict(payload)
+        compact["trees"] = []
+        compact["trees_omitted"] = True
+        envelope["payload"] = compact
+        return _send_packet(envelope, root=root, max_bytes=_MAX_BUS_UDP_BYTES)
+    return False
+
+
+def emit_vision_frame(
+    frame: VisionFramePayload | Mapping[str, Any] | None = None,
+    *,
+    root: Path | None = None,
+) -> bool:
+    """Push a real-time in-game vision overlay frame over the unified loopback UDP bus."""
+    session = _CURRENT_SESSION.get()
+    eff_root = root if root is not None else (session.root if session is not None else None)
+    if not is_active(eff_root):
+        return False
+    if frame is None:
+        spec = VisionFramePayload(clear=True)
+    elif isinstance(frame, VisionFramePayload):
+        spec = frame
+    else:
+        spec = VisionFramePayload(
+            source_w=max(1, int(frame.get("source_w", 1920) or 1920)),
+            source_h=max(1, int(frame.get("source_h", 1080) or 1080)),
+            ttl_ms=max(200, int(frame.get("ttl_ms", 2000) or 2000)),
+            clear=bool(frame.get("clear", False)),
+            headline=str(frame.get("headline") or "")[:96],
+            status=str(frame.get("status") or "")[:160],
+            boxes=list(frame.get("boxes") or ()),
+            waypoint=frame.get("waypoint") if isinstance(frame.get("waypoint"), Mapping) else None,
+            backpack_slots=list(frame.get("backpack_slots") or ()),
+            backpack_summary=str(frame.get("backpack_summary") or "")[:96],
+        )
+    sw = max(1, int(spec.source_w))
+    sh = max(1, int(spec.source_h))
+    clean_boxes = [
+        b for item in list(spec.boxes)[:64]
+        if isinstance(item, Mapping) and (b := _sanitize_box(item, scale_w=float(sw), scale_h=float(sh))) is not None
+    ]
+    clean_slots = [
+        s for item in list(spec.backpack_slots)[:64]
+        if isinstance(item, Mapping) and (s := _sanitize_backpack_slot(item, scale_w=float(sw), scale_h=float(sh))) is not None
+    ]
+    packet: dict[str, Any] = {
+        "v": SCHEMA_VERSION,
+        "kind": "vision",
+        "seq": _next_seq(),
+        "pid": os.getpid(),
+        "ts_ms": int(time.time() * 1000),
+        "source_w": sw,
+        "source_h": sh,
+        "ttl_ms": max(200, int(spec.ttl_ms)),
+        "clear": bool(spec.clear),
+        "headline": str(spec.headline)[:96],
+        "status": str(spec.status)[:160],
+        "boxes": clean_boxes,
+        "waypoint": _sanitize_waypoint(spec.waypoint),
+        "backpack_slots": clean_slots,
+        "backpack_summary": str(spec.backpack_summary)[:96],
+    }
+    return _send_packet(packet, root=eff_root, max_bytes=_MAX_BUS_UDP_BYTES)
+
+
+def clear_vision_frame(*, root: Path | None = None) -> bool:
+    """Clear all active boxes/arrows/slots on the vision overlay."""
+    return emit_vision_frame(VisionFramePayload(clear=True), root=root)

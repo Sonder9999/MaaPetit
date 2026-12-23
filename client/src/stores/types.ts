@@ -509,6 +509,10 @@ export interface AppState {
   minimapSettings: import('../windows/minimapTypes').MinimapSettings;
   updateMinimapSettings: (patch: Partial<import('../windows/minimapTypes').MinimapSettings>) => void;
 
+  // 游戏画面内透明视觉叠加层配置
+  visionOverlaySettings: import('../windows/visionTypes').VisionOverlayOptions;
+  updateVisionOverlaySettings: (patch: Partial<import('../windows/visionTypes').VisionOverlayOptions>) => void;
+
   // 全局快捷键注册失败信息（不落盘，仅本次运行）
   globalHotkeyError: GlobalHotkeyError | null;
   setGlobalHotkeyError: (err: GlobalHotkeyError | null) => void;

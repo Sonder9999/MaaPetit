@@ -25,7 +25,9 @@ import { useBackendSync } from '@/hooks/app/useBackendSync';
 import { useWindowPreferences } from '@/hooks/app/useWindowPreferences';
 import { useAppHotkeys } from '@/hooks/app/useAppHotkeys';
 import { useMinimapSync } from '@/hooks/app/useMinimapSync';
+import { useVisionOverlaySync } from '@/hooks/useVisionOverlaySync';
 import { useTrayCommands } from '@/hooks/app/useTrayCommands';
+import { useAppStore } from '@/stores/appStore';
 
 const LazySettingsPage = lazy(async () => {
   const module = await import('@/components/SettingsPage');
@@ -106,6 +108,8 @@ function App() {
   useWindowPreferences(bindings);
   useAppHotkeys(bindings);
   useMinimapSync(bindings);
+  const visionOverlaySettings = useAppStore((s) => s.visionOverlaySettings);
+  useVisionOverlaySync(visionOverlaySettings);
   useTrayCommands();
 
   const toaster = (

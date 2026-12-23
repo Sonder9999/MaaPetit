@@ -155,6 +155,8 @@ struct TelemetryBuffer {
     diagnostics_consumer: bool,
     debug_consumer: bool,
     island_consumer: bool,
+    minimap_consumer: bool,
+    vision_consumer: bool,
     latest_state: Option<serde_json::Value>,
     logs: VecDeque<serde_json::Value>,
 }
@@ -177,6 +179,8 @@ impl Default for TelemetryBuffer {
             diagnostics_consumer: false,
             debug_consumer: false,
             island_consumer: false,
+            minimap_consumer: false,
+            vision_consumer: false,
             latest_state: None,
             logs: VecDeque::with_capacity(MAX_BUFFERED_LOGS),
         }
@@ -185,7 +189,11 @@ impl Default for TelemetryBuffer {
 
 impl TelemetryBuffer {
     fn any_consumer_active(&self) -> bool {
-        self.diagnostics_consumer || self.debug_consumer || self.island_consumer
+        self.diagnostics_consumer
+            || self.debug_consumer
+            || self.island_consumer
+            || self.minimap_consumer
+            || self.vision_consumer
     }
 }
 
@@ -249,6 +257,8 @@ enum TelemetryConsumer {
     Diagnostics,
     DebugOverlay,
     FishingIsland,
+    Minimap,
+    VisionOverlay,
 }
 
 fn update_telemetry_consumer_locked(
@@ -261,6 +271,8 @@ fn update_telemetry_consumer_locked(
         TelemetryConsumer::Diagnostics => buf.diagnostics_consumer = active,
         TelemetryConsumer::DebugOverlay => buf.debug_consumer = active,
         TelemetryConsumer::FishingIsland => buf.island_consumer = active,
+        TelemetryConsumer::Minimap => buf.minimap_consumer = active,
+        TelemetryConsumer::VisionOverlay => buf.vision_consumer = active,
     }
     if buf.any_consumer_active() {
         true
@@ -275,7 +287,11 @@ pub(crate) fn diagnostics(app: &AppHandle, active: bool) {
 }
 
 fn set_telemetry_consumer(app: &AppHandle, consumer: TelemetryConsumer, active: bool) {
-    let effective = cfg!(target_os = "windows") && active;
+    let allow_platform = match consumer {
+        TelemetryConsumer::Minimap => true,
+        _ => cfg!(target_os = "windows"),
+    };
+    let effective = allow_platform && active;
     let ep_path = endpoint_file_path();
     let should_run = {
         let mut tb = lock_telemetry();
@@ -289,6 +305,16 @@ fn set_telemetry_consumer(app: &AppHandle, consumer: TelemetryConsumer, active: 
 /// 供钓鱼灵动岛共享本地 UDP 遥测流：即使未开启调试信息浮窗，灵动岛仍可实时显示收线/瞄准/巡逻/抛竿状态。
 pub(super) fn set_fishing_island_telemetry_consumer(app: &AppHandle, active: bool) {
     set_telemetry_consumer(app, TelemetryConsumer::FishingIsland, active);
+}
+
+/// 供悬浮小地图共享本地 UDP 推送总线，消除 12 Hz 高频写盘轮询抖动。
+pub(crate) fn set_minimap_telemetry_consumer(app: &AppHandle, active: bool) {
+    set_telemetry_consumer(app, TelemetryConsumer::Minimap, active);
+}
+
+/// 供游戏画面内透明视觉叠加层共享本地 UDP 推送总线。
+pub(super) fn set_vision_telemetry_consumer(app: &AppHandle, active: bool) {
+    set_telemetry_consumer(app, TelemetryConsumer::VisionOverlay, active);
 }
 
 fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -412,6 +438,8 @@ enum PacketKind {
     Harvest,
     State,
     Log,
+    Minimap,
+    Vision,
     Ignored,
 }
 
@@ -434,6 +462,11 @@ fn ingest_udp_packet(
             push_log_entry(buf, val.clone());
             (PacketKind::Log, Some(val))
         }
+        "minimap" => {
+            let payload = val.get("payload").cloned().unwrap_or(val);
+            (PacketKind::Minimap, Some(payload))
+        }
+        "vision" => (PacketKind::Vision, Some(val)),
         _ => (PacketKind::Ignored, None),
     }
 }
@@ -488,7 +521,7 @@ fn ensure_udp_receiver_running(app: &AppHandle) {
     let spawned = std::thread::Builder::new()
         .name("maapetit-debug-hud-udp".into())
         .spawn(move || {
-            let mut recv_buf = [0u8; 8192];
+            let mut recv_buf = vec![0u8; 65536];
             while !stop_flag.load(Ordering::Acquire) {
                 match socket.recv_from(&mut recv_buf) {
                     Ok((n, _addr)) if n > 0 => {
@@ -507,6 +540,17 @@ fn ensure_udp_receiver_running(app: &AppHandle) {
                                         super::island::resident::packet(payload);
                                     }
                                     // Ephemeral scene data does not belong in debug traces.
+                                    continue;
+                                }
+                                PacketKind::Minimap => {
+                                    crate::commands::minimap::ingest_udp_minimap_state(
+                                        &app_handle,
+                                        payload,
+                                    );
+                                    continue;
+                                }
+                                PacketKind::Vision => {
+                                    super::vision::ingest_udp_vision_frame(&app_handle, payload);
                                     continue;
                                 }
                                 PacketKind::State => {

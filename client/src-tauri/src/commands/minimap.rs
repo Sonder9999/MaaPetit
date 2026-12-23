@@ -1,8 +1,8 @@
 //! Tauri v2 小地图独立窗口（悬浮穿透 / 独立可截屏窗口双模式）、防截图保护切换、
 //! 截图保存、原子覆写回写与轻量 `minimap_state.json` 轮询推送。
 use super::minimap_logic::{
-    default_overrides_value, normalize_window_mode, validate_png_data_url, DEFAULT_H, DEFAULT_W,
-    FALLBACK_MARGIN, MAX_SIZE, MIN_SIZE,
+    default_overrides_value, normalize_base_layer, normalize_window_mode, validate_png_data_url,
+    DEFAULT_H, DEFAULT_W, FALLBACK_MARGIN, MAX_SIZE, MIN_SIZE,
 };
 pub use super::minimap_logic::{
     clamp_rect_to_monitors, merge_overrides_json, validate_island_id, MinimapOverridesPatch,
@@ -50,6 +50,10 @@ struct MinimapInner {
     language: Option<String>,
     window_mode: String,
     allow_capture: bool,
+    base_layer: String,
+    auto_zoom_follow: bool,
+    latest_udp_state: Option<Value>,
+    last_udp_at: Option<Instant>,
 }
 
 impl Default for MinimapInner {
@@ -65,6 +69,10 @@ impl Default for MinimapInner {
             language: None,
             window_mode: "overlay".to_string(),
             allow_capture: false,
+            base_layer: "fused".to_string(),
+            auto_zoom_follow: true,
+            latest_udp_state: None,
+            last_udp_at: None,
         }
     }
 }
@@ -261,11 +269,68 @@ fn ensure_minimap_window(app: &AppHandle, state: &Arc<MinimapState>, geom: Optio
     Ok(win)
 }
 
-/// 启动全局唯一的轻量状态文件轮询协程（~100ms 仅检查 `modified + len`，空闲关闭零读盘）。
+const UDP_FRESH_WINDOW: Duration = Duration::from_millis(1500);
+
+fn dispatch_minimap_state(app: &AppHandle, st: &Arc<MinimapState>, val: &Value) -> bool {
+    if st.app_exiting.load(Ordering::SeqCst) {
+        return true;
+    }
+    let (auto_show, pinned, edit_mode, window_mode, allow_capture) = {
+        let g = lock_inner(st);
+        (g.auto_show, g.pinned_open, g.edit_mode, g.window_mode.clone(), g.allow_capture)
+    };
+    let visible = app
+        .get_webview_window(MINIMAP_WINDOW_LABEL)
+        .and_then(|w| w.is_visible().ok())
+        .unwrap_or(false);
+    let active = val.get("active").and_then(Value::as_bool).unwrap_or(false);
+    let mut ok = true;
+    if active && auto_show && !visible {
+        match ensure_minimap_window(app, st, None) {
+            Ok(win) => {
+                apply_window_appearance(&win, &window_mode, edit_mode, allow_capture);
+                if win.show().is_err() {
+                    ok = false;
+                } else {
+                    apply_window_appearance(&win, &window_mode, edit_mode, allow_capture);
+                    let _ = app.emit_to("main", "minimap:visibility", true);
+                    log::info!("检测到小地图任务激活，autoShow 自动弹出悬浮小地图");
+                }
+            }
+            Err(_) => {
+                ok = false;
+            }
+        }
+    } else if !active && visible && !pinned && !edit_mode {
+        if let Some(win) = app.get_webview_window(MINIMAP_WINDOW_LABEL) {
+            log::info!("小地图任务已结束且窗口未固定，autoShow 自动隐藏悬浮小地图");
+            let _ = win.hide();
+            let _ = app.emit_to("main", "minimap:visibility", false);
+        }
+    }
+    let _ = app.emit_to(MINIMAP_WINDOW_LABEL, "minimap:state", val);
+    ok
+}
+
+/// 统一 UDP 总线实时入口：零写盘轮询延迟，直接缓存最新状态并通过 Tauri event 推给小地图前端。
+pub(crate) fn ingest_udp_minimap_state(app: &AppHandle, val: Value) {
+    let Some(state) = app.try_state::<Arc<MinimapState>>() else {
+        return;
+    };
+    {
+        let mut g = lock_inner(state.inner());
+        g.latest_udp_state = Some(val.clone());
+        g.last_udp_at = Some(Instant::now());
+    }
+    let _ = dispatch_minimap_state(app, state.inner(), &val);
+}
+
+/// 启动统一 UDP 推送订阅与低频静态快照兜底轮询（UDP 活跃期间自动跳过读盘）。
 pub fn ensure_watcher_started(app: &AppHandle, state: &Arc<MinimapState>) {
     if state.app_exiting.load(Ordering::SeqCst) {
         return;
     }
+    super::overlay::debug::set_minimap_telemetry_consumer(app, true);
     if state.watcher_started.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
     }
@@ -273,23 +338,21 @@ pub fn ensure_watcher_started(app: &AppHandle, state: &Arc<MinimapState>) {
     let st = Arc::clone(state);
     tauri::async_runtime::spawn(async move {
         let mut last_sig: Option<(Option<SystemTime>, u64)> = None;
-        let mut last_err_log: Option<Instant> = None;
-        let warn_throttled = |slot: &mut Option<Instant>, msg: String| {
-            let now = Instant::now();
-            if slot.is_none_or(|prev| now.duration_since(prev) >= Duration::from_secs(30)) {
-                *slot = Some(now);
-                log::warn!("{}", msg);
-            }
-        };
         loop {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
             if st.app_exiting.load(Ordering::SeqCst) {
                 break;
             }
-            let (auto_show, pinned, edit_mode, window_mode, allow_capture) = {
+            let (auto_show, udp_fresh) = {
                 let g = lock_inner(&st);
-                (g.auto_show, g.pinned_open, g.edit_mode, g.window_mode.clone(), g.allow_capture)
+                let fresh = g
+                    .last_udp_at
+                    .is_some_and(|t| t.elapsed() < UDP_FRESH_WINDOW);
+                (g.auto_show, fresh)
             };
+            if udp_fresh {
+                continue;
+            }
             let visible = app_h.get_webview_window(MINIMAP_WINDOW_LABEL).and_then(|w| w.is_visible().ok()).unwrap_or(false);
             if !visible && !auto_show {
                 continue;
@@ -304,38 +367,9 @@ pub fn ensure_watcher_started(app: &AppHandle, state: &Arc<MinimapState>) {
                 continue;
             }
             let Ok(Some(val)) = read_json_limited(&path) else { continue };
-
-            let active = val.get("active").and_then(Value::as_bool).unwrap_or(false);
-            let mut commit_sig = true;
-            if active && auto_show && !visible {
-                match ensure_minimap_window(&app_h, &st, None) {
-                    Ok(win) => {
-                        apply_window_appearance(&win, &window_mode, edit_mode, allow_capture);
-                        if let Err(err) = win.show() {
-                            commit_sig = false;
-                            warn_throttled(&mut last_err_log, format!("自动弹出悬浮小地图 show 失败: {err}"));
-                        } else {
-                            apply_window_appearance(&win, &window_mode, edit_mode, allow_capture);
-                            let _ = app_h.emit_to("main", "minimap:visibility", true);
-                            log::info!("检测到小地图任务激活，autoShow 自动弹出悬浮小地图");
-                        }
-                    }
-                    Err(err) => {
-                        commit_sig = false;
-                        warn_throttled(&mut last_err_log, format!("自动弹出悬浮小地图建窗失败: {err}"));
-                    }
-                }
-            } else if !active && visible && !pinned && !edit_mode {
-                if let Some(win) = app_h.get_webview_window(MINIMAP_WINDOW_LABEL) {
-                    log::info!("小地图任务已结束且窗口未固定，autoShow 自动隐藏悬浮小地图");
-                    let _ = win.hide();
-                    let _ = app_h.emit_to("main", "minimap:visibility", false);
-                }
-            }
-            if commit_sig {
+            if dispatch_minimap_state(&app_h, &st, &val) {
                 last_sig = Some(sig);
             }
-            let _ = app_h.emit_to(MINIMAP_WINDOW_LABEL, "minimap:state", &val);
         }
     });
 }
@@ -404,6 +438,7 @@ pub async fn close_minimap_window(app: AppHandle, state: State<'_, Arc<MinimapSt
 /// WebView 会让进程继续存活、托盘图标无法随主窗口消失，且「显示主窗口」因 main 已销毁而失效。
 /// 「关闭时最小化到托盘」只 hide 主窗口、不触发 `Destroyed`，因此不会走到这里。
 pub fn shutdown(app: &AppHandle) {
+    super::overlay::debug::set_minimap_telemetry_consumer(app, false);
     if let Some(state) = app.try_state::<Arc<MinimapState>>() {
         state.app_exiting.store(true, Ordering::SeqCst);
         {
@@ -597,10 +632,19 @@ pub fn sync_minimap_settings(
         if let Some(ac) = settings.allow_capture {
             if g.allow_capture != ac { g.allow_capture = ac; visual_changed = true; appearance_changed = true; }
         }
+        if let Some(bl_raw) = settings.base_layer.as_deref() {
+            if let Ok(bl) = normalize_base_layer(bl_raw) {
+                if g.base_layer != bl { g.base_layer = bl; visual_changed = true; }
+            }
+        }
+        if let Some(az) = settings.auto_zoom_follow {
+            if g.auto_zoom_follow != az { g.auto_zoom_follow = az; visual_changed = true; }
+        }
         let cfg = if broadcast.unwrap_or(true) && visual_changed {
             Some(json!({
                 "opacity": g.opacity, "viewMode": g.view_mode, "zoom": g.zoom, "language": g.language,
                 "windowMode": g.window_mode, "allowCapture": g.allow_capture,
+                "baseLayer": g.base_layer, "autoZoomFollow": g.auto_zoom_follow,
             }))
         } else {
             None
@@ -645,6 +689,8 @@ pub fn get_minimap_settings(state: State<'_, Arc<MinimapState>>) -> MinimapSynce
         language: g.language.clone(),
         window_mode: Some(g.window_mode.clone()),
         allow_capture: Some(g.allow_capture),
+        base_layer: Some(g.base_layer.clone()),
+        auto_zoom_follow: Some(g.auto_zoom_follow),
     }
 }
 
@@ -659,7 +705,10 @@ pub fn set_minimap_auto_show(app: AppHandle, state: State<'_, Arc<MinimapState>>
 }
 
 #[tauri::command]
-pub fn get_minimap_snapshot() -> Result<Option<Value>, String> {
+pub fn get_minimap_snapshot(state: State<'_, Arc<MinimapState>>) -> Result<Option<Value>, String> {
+    if let Some(live) = lock_inner(state.inner()).latest_udp_state.clone() {
+        return Ok(Some(live));
+    }
     read_json_limited(&state_json_path()?)
 }
 
@@ -737,24 +786,88 @@ pub fn get_minimap_island_objects(island_id: String) -> Result<Value, String> {
     Ok(read_json_limited(&dir.join("objects.json"))?.unwrap_or_else(|| json!({ "trees": [], "buildings": [] })))
 }
 
+fn encode_image_data_url(path: &Path, mime: &str) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("读取底图元信息失败: {e}"))?;
+    if meta.len() == 0 || meta.len() > MAX_PANO_BYTES {
+        return Err(format!("底图体积非法（上限 {} MiB）。", MAX_PANO_BYTES / (1024 * 1024)));
+    }
+    let bytes = std::fs::read(path).map_err(|e| format!("读取底图失败: {e}"))?;
+    Ok(format!("data:{mime};base64,{}", BASE64.encode(&bytes)))
+}
+
 #[tauri::command]
 pub fn get_minimap_pano_data_url(island_id: String) -> Result<String, String> {
     let dir = resolve_island_dir(&island_id)?;
     let preview = dir.join("pano_preview.jpg");
     let full = dir.join("pano_rect.png");
-    let (path, mime) = if preview.is_file() {
-        (preview, "image/jpeg")
+    let cache = dir.join("pano_cache.png");
+    if preview.is_file() {
+        encode_image_data_url(&preview, "image/jpeg")
     } else if full.is_file() {
-        (full, "image/png")
+        encode_image_data_url(&full, "image/png")
+    } else if cache.is_file() {
+        encode_image_data_url(&cache, "image/png")
     } else {
-        return Err("未找到岛屿全景底图 pano_rect.png。".into());
-    };
-    let meta = std::fs::metadata(&path).map_err(|e| format!("读取底图元信息失败: {e}"))?;
-    if meta.len() == 0 || meta.len() > MAX_PANO_BYTES {
-        return Err(format!("底图体积非法（上限 {} MiB）。", MAX_PANO_BYTES / (1024 * 1024)));
+        Err("未找到岛屿全景底图 pano_rect.png。".into())
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("读取底图失败: {e}"))?;
-    Ok(format!("data:{mime};base64,{}", BASE64.encode(&bytes)))
+}
+
+#[tauri::command]
+pub fn get_minimap_layer_data_url(island_id: String, layer: String) -> Result<String, String> {
+    let kind = normalize_base_layer(&layer)?;
+    let dir = resolve_island_dir(&island_id)?;
+    match kind.as_str() {
+        "cache" => {
+            let cache = dir.join("pano_cache.png");
+            if cache.is_file() {
+                encode_image_data_url(&cache, "image/png")
+            } else {
+                Err("未找到缓存地形底图 pano_cache.png。".into())
+            }
+        }
+        "scan" => {
+            let scan = dir.join("pano_scan.png");
+            let preview = dir.join("pano_preview.jpg");
+            let full = dir.join("pano_rect.png");
+            if scan.is_file() {
+                encode_image_data_url(&scan, "image/png")
+            } else if preview.is_file() {
+                encode_image_data_url(&preview, "image/jpeg")
+            } else if full.is_file() {
+                encode_image_data_url(&full, "image/png")
+            } else {
+                Err("未找到扫描底图。".into())
+            }
+        }
+        _ => {
+            let fused = dir.join("pano_fused.png");
+            if fused.is_file() {
+                encode_image_data_url(&fused, "image/png")
+            } else {
+                get_minimap_pano_data_url(island_id)
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn get_minimap_available_layers(island_id: String) -> Result<Vec<String>, String> {
+    let dir = resolve_island_dir(&island_id)?;
+    let has_cache = dir.join("pano_cache.png").is_file();
+    let has_scan = dir.join("pano_scan.png").is_file()
+        || dir.join("pano_preview.jpg").is_file()
+        || dir.join("pano_rect.png").is_file();
+    let mut out = Vec::new();
+    if has_cache {
+        out.push("cache".to_string());
+    }
+    if has_scan {
+        out.push("scan".to_string());
+    }
+    if has_cache && has_scan {
+        out.push("fused".to_string());
+    }
+    Ok(out)
 }
 
 #[tauri::command]

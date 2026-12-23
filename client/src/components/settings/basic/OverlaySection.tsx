@@ -26,6 +26,8 @@ export function OverlaySection() {
     resetFishingOverlayPosition,
     minimapSettings,
     updateMinimapSettings,
+    visionOverlaySettings,
+    updateVisionOverlaySettings,
     backendOS,
   } = useAppStore(
     useShallow((state) => ({
@@ -37,6 +39,8 @@ export function OverlaySection() {
       resetFishingOverlayPosition: state.resetFishingOverlayPosition,
       minimapSettings: state.minimapSettings,
       updateMinimapSettings: state.updateMinimapSettings,
+      visionOverlaySettings: state.visionOverlaySettings,
+      updateVisionOverlaySettings: state.updateVisionOverlaySettings,
       backendOS: state.backendOS,
     })),
   );
@@ -645,6 +649,74 @@ export function OverlaySection() {
               />
             </div>
           </div>
+
+          {/* 游戏画面内透明视觉叠加层（仅 Windows） */}
+          {isWindowsOS(backendOS) && (
+            <>
+              <div hidden={!show('minimap.visionOverlayTitle')} className="mp-set-row">
+                <div className="mp-set-row-left">
+                  <div className="mp-set-row-label">
+                    <span>{t('minimap.visionOverlayTitle')}</span>
+                    <HelpTip alwaysVisible content={t('minimap.visionOverlayHint')} />
+                  </div>
+                </div>
+                <div className="mp-set-row-right">
+                  <SwitchButton
+                    ariaLabel={t('minimap.visionOverlayTitle')}
+                    value={Boolean(visionOverlaySettings.enabled)}
+                    onChange={(v) => updateVisionOverlaySettings({ enabled: v })}
+                  />
+                </div>
+              </div>
+
+              {visionOverlaySettings.enabled && (
+                <div className="mp-set-sub">
+                  <div className="mp-set-row">
+                    <div className="mp-set-row-left">
+                      <div className="mp-set-row-label">
+                        <span>{t('minimap.visionOverlayYolo')}</span>
+                      </div>
+                    </div>
+                    <div className="mp-set-row-right">
+                      <SwitchButton
+                        ariaLabel={t('minimap.visionOverlayYolo')}
+                        value={Boolean(visionOverlaySettings.showYoloBoxes)}
+                        onChange={(v) => updateVisionOverlaySettings({ showYoloBoxes: v })}
+                      />
+                    </div>
+                  </div>
+                  <div className="mp-set-row">
+                    <div className="mp-set-row-left">
+                      <div className="mp-set-row-label">
+                        <span>{t('minimap.visionOverlayNav')}</span>
+                      </div>
+                    </div>
+                    <div className="mp-set-row-right">
+                      <SwitchButton
+                        ariaLabel={t('minimap.visionOverlayNav')}
+                        value={Boolean(visionOverlaySettings.showNavGuides)}
+                        onChange={(v) => updateVisionOverlaySettings({ showNavGuides: v })}
+                      />
+                    </div>
+                  </div>
+                  <div className="mp-set-row">
+                    <div className="mp-set-row-left">
+                      <div className="mp-set-row-label">
+                        <span>{t('minimap.visionOverlayBackpack')}</span>
+                      </div>
+                    </div>
+                    <div className="mp-set-row-right">
+                      <SwitchButton
+                        ariaLabel={t('minimap.visionOverlayBackpack')}
+                        value={Boolean(visionOverlaySettings.showBackpackSlots)}
+                        onChange={(v) => updateVisionOverlaySettings({ showBackpackSlots: v })}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
         </DesktopOnlyWrapper>
       </div>
     </section>

@@ -4124,6 +4124,18 @@ export default {
     zSourceNavmesh: 'NavMesh',
     zSourceInferredTier: 'Inferred tier',
     zSourceNone: 'Unknown',
+    layerSwitch: 'Cycle map layer (Fused / Cache terrain / Scan base)',
+    layerFused: 'Fused',
+    layerCache: 'Cache',
+    layerScan: 'Scan',
+    autoZoomOn: 'Disable auto-zoom follow',
+    autoZoomOff: 'Enable auto-zoom follow',
+    fishingTourProgress: 'Spot {{current}}/{{total}}',
+    visionOverlayTitle: 'In-Game Vision Overlay',
+    visionOverlayHint: 'Render YOLO detection boxes, waypoint arrows, and backpack live scan slots over the game client',
+    visionOverlayYolo: 'Show YOLO detection boxes',
+    visionOverlayNav: 'Show navigation waypoint guides',
+    visionOverlayBackpack: 'Show backpack scan slots',
   },
   stats: {
     page: {

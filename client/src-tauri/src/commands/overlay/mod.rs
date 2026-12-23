@@ -17,6 +17,7 @@ pub(super) mod radiant;
 pub(super) mod star_order;
 #[cfg(windows)]
 pub(super) mod story_auction;
+pub(super) mod vision;
 #[cfg(windows)]
 pub(in crate::commands) mod z_order;
 
@@ -25,6 +26,7 @@ pub(crate) fn close(app: &AppHandle) {
     story_auction::close(app);
     radiant::close(app);
     star_order::close(app);
+    vision::destroy_overlay(app);
     destroy_fishing_overlay(app);
     destroy_debug_overlay(app);
 }
