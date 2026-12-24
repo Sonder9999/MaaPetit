@@ -549,18 +549,32 @@ def _rectify_pano_by_chunk_grid(
     if cache_world is not None:
         try:
             from maapetit.agent.navigation.game_cache_map import align_chunk_grid_to_world
-            aligned_grid, (res_dc, res_dr), align_score = align_chunk_grid_to_world(
-                pano, grid, cache_world, valid_mask=valid_mask,
-            )
-            if align_score > 0.25:
-                grid = aligned_grid
+            from maapetit.agent.navigation.game_cache_perception import fuse_game_cache_to_snapshot
+            from maapetit.agent.navigation.game_cache_registration import align_world_to_snapshot
+            snapshot = fuse_game_cache_to_snapshot(cache_world)
+            reg = align_world_to_snapshot(pano, grid, snapshot, valid_mask=valid_mask)
+            if reg is not None and reg.score > 0.25:
+                grid = reg.aligned_grid
                 aligned_with_cache = True
                 wg_c = cache_world.grid
                 runtime.log(
-                    f"区块与游戏缓存逐格对齐：{grid.chunks_x}×{grid.chunks_y} 区块 = {grid.cells_x}×{grid.cells_y} 格"
+                    f"区块与游戏缓存融合配准（{reg.alignment_mode}）：{grid.chunks_x}×{grid.chunks_y} 区块 = {grid.cells_x}×{grid.cells_y} 格"
                     f"（gx={wg_c.gx_min}..{wg_c.gx_min + wg_c.width}, gz={wg_c.gz_min}..{wg_c.gz_min + wg_c.height}，"
-                    f"逐格核验偏差=({res_dc:+d},{res_dr:+d}) 格，匹配分={align_score:.3f}）"
+                    f"匹配分={reg.score:.3f}）"
                 )
+            else:
+                aligned_grid, (res_dc, res_dr), align_score = align_chunk_grid_to_world(
+                    pano, grid, cache_world, valid_mask=valid_mask,
+                )
+                if align_score > 0.25:
+                    grid = aligned_grid
+                    aligned_with_cache = True
+                    wg_c = cache_world.grid
+                    runtime.log(
+                        f"区块与游戏缓存逐格对齐：{grid.chunks_x}×{grid.chunks_y} 区块 = {grid.cells_x}×{grid.cells_y} 格"
+                        f"（gx={wg_c.gx_min}..{wg_c.gx_min + wg_c.width}, gz={wg_c.gz_min}..{wg_c.gz_min + wg_c.height}，"
+                        f"逐格核验偏差=({res_dc:+d},{res_dr:+d}) 格，匹配分={align_score:.3f}）"
+                    )
         except (TaskStopped, GameWindowClosed):
             raise
         except Exception as exc:
@@ -605,7 +619,7 @@ def _probe_game_cache_world(
             target_wg = existing_wg
         else:
             target_wg = inferred_wg
-        world = chosen.to_world_grid(grid=target_wg, samples=4)
+        world = chosen.to_dual_surface_world_grid(grid=target_wg)
         wg_dict = world_grid_meta(world.grid)
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         runtime.log(f"[警告] 读取游戏缓存高程失败（{exc}），本次建图将没有高程数据。")
