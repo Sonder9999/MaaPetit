@@ -330,8 +330,8 @@ def test_closed_loop_converges_from_off_screen_to_centered(monkeypatch: pytest.M
     _draw_in_view_player(f_center, 640, 302, facing_screen_deg=-90.0, scale=scale)
     cv2.rectangle(f_center, (100, 140), (380, 420), (140, 180, 110), -1)
 
-    # Sequence: ensure_map_open capture + step0 capture + after_pan0 + step1 capture + after_pan1 + step2 capture
-    rt = _FakeRuntime([f_off, f_off, f_edge, f_edge, f_center, f_center])
+    # Sequence: ensure_map_open capture + step0 capture + step1 capture + step2 capture
+    rt = _FakeRuntime([f_off, f_off, f_edge, f_center])
     summary = locate_player_on_map_closed_loop(rt, max_steps=6, settle_s=0.0)
 
     assert summary.succeeded
