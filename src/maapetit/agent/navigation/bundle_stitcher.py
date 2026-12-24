@@ -179,6 +179,43 @@ def extract_features(image: Frame) -> Frame:
     return signal - cv2.GaussianBlur(signal, (0, 0), 11.0)
 
 
+def extract_gradient_features(image: Frame) -> Frame:
+    """提取光照无关 Sobel 梯度幅值特征图，用于雪地/纯草地等弱纹理瓦片的兜底配准。"""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    blurred = cv2.GaussianBlur(gray.astype(np.float32), (3, 3), 0.0)
+    gx = cv2.Sobel(blurred, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(blurred, cv2.CV_32F, 0, 1, ksize=3)
+    mag = cv2.magnitude(gx, gy)
+    return cv2.GaussianBlur(mag, (3, 3), 0.0)
+
+
+def _match_pair_pyramid(
+    feat_full: Sequence[Frame],
+    feat_half: Sequence[Frame],
+    pair: tuple[int, int],
+    bounds: tuple[int, int, int, int],
+    valid_masks: tuple[Frame | None, Frame | None],
+) -> tuple[float, float, float]:
+    i, j = pair
+    vm_full, vm_half = valid_masks
+    coarse = match_overlap(feat_half[i], feat_half[j], bounds, scale=2, valid_mask=vm_half)
+    if coarse[2] <= 0:
+        return coarse
+    rx, ry = int(round(coarse[0])), int(round(coarse[1]))
+    return match_overlap(
+        feat_full[i],
+        feat_full[j],
+        (
+            max(bounds[0], rx - 5),
+            min(bounds[1], rx + 5),
+            max(bounds[2], ry - 5),
+            min(bounds[3], ry + 5),
+        ),
+        scale=1,
+        valid_mask=vm_full,
+    )
+
+
 def _unique_linspace(start: int, stop: int, num: int) -> list[int]:
     if stop <= start:
         return [start]
@@ -459,23 +496,24 @@ def stitch_serpentine_rows(
     links: list[str] = []
     scores: list[float] = []
 
+    grad_cache: dict[int, tuple[Frame, Frame]] = {}
+
+    def _get_grad(idx: int) -> tuple[Frame, Frame]:
+        hit = grad_cache.get(idx)
+        if hit is None:
+            gf = extract_gradient_features(images[idx])
+            hit = (gf, cv2.pyrDown(gf.astype(np.float32)))
+            grad_cache[idx] = hit
+        return hit
+
     def _measure(i: int, j: int, bounds: tuple[int, int, int, int]) -> tuple[float, float, float]:
-        coarse = match_overlap(half[i], half[j], bounds, scale=2, valid_mask=vm_half)
-        if coarse[2] <= 0:
-            return coarse
-        rx, ry = int(round(coarse[0])), int(round(coarse[1]))
-        return match_overlap(
-            features[i],
-            features[j],
-            (
-                max(bounds[0], rx - 5),
-                min(bounds[1], rx + 5),
-                max(bounds[2], ry - 5),
-                min(bounds[3], ry + 5),
-            ),
-            scale=1,
-            valid_mask=vm_full,
-        )
+        primary = _match_pair_pyramid(features, half, (i, j), bounds, (vm_full, vm_half))
+        if primary[2] >= min_score:
+            return primary
+        gf_i, gh_i = _get_grad(i)
+        gf_j, gh_j = _get_grad(j)
+        grad_res = _match_pair_pyramid((gf_i, gf_j), (gh_i, gh_j), (0, 1), bounds, (vm_full, vm_half))
+        return grad_res if grad_res[2] > primary[2] + 0.05 else primary
 
     def _add_edge(i: int, j: int, dx: float, dy: float, score: float, weight: float, kind: str) -> None:
         edges.append((i, j, dx, dy, weight))
@@ -677,6 +715,7 @@ def stitch_serpentine_rows(
 __all__ = [
     "estimate_grid_projection",
     "extract_features",
+    "extract_gradient_features",
     "infer_camera_increment",
     "largest_valid_rect",
     "match_overlap",
