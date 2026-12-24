@@ -16,14 +16,20 @@ import re
 import struct
 from typing import Any
 
+import cv2
 import numpy as np
 from numpy.typing import NDArray
 
-from maapetit.agent.img_types import F32Array, Frame, MaskBool
+from maapetit.agent.img_types import F32Array, Frame, MaskBool, U8Array
 
 BTID_MAGIC = b"BTID"
 NVDB_MAGIC = b"NVDB"
 VAND_MAGIC = b"VAND"
+UBLK_MAGIC = b"UBLK"
+INITIAL_ISLAND_HEIGHT = 144
+EXPANDED_ISLAND_HEIGHT = 192
+DUAL_SURFACE_VOXEL_SAMPLES = 12
+DUAL_SURFACE_SUBCELL_SCALE = 4
 BTID_VERSION = 2
 NVDB_TILE_VERSION = 16
 BTID_HEADER_BYTES = 24
@@ -88,6 +94,43 @@ class WorldGrid:
     @property
     def cell_count(self) -> int:
         return self.width * self.height
+
+    @property
+    def gx_max_exclusive(self) -> int:
+        return self.gx_min + self.width
+
+    @property
+    def gz_max_exclusive(self) -> int:
+        return self.gz_min + self.height
+
+    def world_to_cell_edge(self, x: float, z: float) -> tuple[float, float]:
+        """连续世界坐标 `(x, z)` -> 单元格边界坐标 `(col_edge, row_edge)`。"""
+        return self.continuous_world_position(x, z)
+
+    @classmethod
+    def expanded_island(cls) -> "WorldGrid":
+        """13x12 扩建岛屿标准世界栅格（208x192, gx=[320..527], gz=[128..319]）。"""
+        return cls(height=EXPANDED_ISLAND_HEIGHT)
+
+    @classmethod
+    def infer_from_data(
+        cls,
+        cells: Iterable[tuple[int, int]],
+        polygons: Sequence["NavPolygon"],
+    ) -> "WorldGrid":
+        """对齐 BPP ``InferGrid``：存在北部扩建格或顶点时返回 208x192，否则返回 208x144。"""
+        full = cls.expanded_island()
+        north = full.gz_min + INITIAL_ISLAND_HEIGHT
+        for gx, gz in cells:
+            if full.gx_min <= gx < full.gx_max_exclusive and north <= gz < full.gz_max_exclusive:
+                return full
+        north_row_limit = float(full.height - INITIAL_ISLAND_HEIGHT) - 0.001
+        for poly in polygons:
+            for vx, _vy, vz in poly.vertices:
+                col, row = full.world_to_cell_edge(vx, vz)
+                if -0.001 <= col <= full.width + 0.001 and -0.001 <= row < north_row_limit:
+                    return full
+        return cls(height=INITIAL_ISLAND_HEIGHT)
 
     def grid_position(self, gx: Any, gz: Any) -> tuple[Any, Any]:
         """区块坐标 -> 栅格 (col,row)；row 向下增长，因此对 Gz 做一次翻转。"""
@@ -191,6 +234,9 @@ class NavGrid:
     flags: NDArray[np.uint16]
     coverage: F32Array
     samples: int = 1
+    surface1_coverage: F32Array | None = None
+    subcell_collider_map: U8Array | None = None
+    subcell_scale: int = 0
 
     def __post_init__(self) -> None:
         height = np.asarray(self.height, dtype=np.float32)
@@ -204,6 +250,14 @@ class NavGrid:
         self.flags = flags
         self.coverage = coverage
         self.samples = int(self.samples)
+        if self.surface1_coverage is not None:
+            s1 = np.asarray(self.surface1_coverage, dtype=np.float32)
+            if s1.shape != height.shape:
+                raise ValueError("NavGrid.surface1_coverage 必须与 height 同形状")
+            self.surface1_coverage = s1
+        if self.subcell_collider_map is not None:
+            self.subcell_collider_map = np.asarray(self.subcell_collider_map, dtype=np.uint8)
+        self.subcell_scale = int(self.subcell_scale)
 
     @property
     def covered_cells(self) -> int:
@@ -227,6 +281,8 @@ class NavGrid:
             "coverage": round(self.coverage_mean, 6),
             "height_min": None if hr is None else round(hr[0], 4),
             "height_max": None if hr is None else round(hr[1], 4),
+            "has_surface1": self.surface1_coverage is not None,
+            "subcell_scale": self.subcell_scale,
         }
 
 
@@ -287,6 +343,7 @@ class GameCacheSet:
     map_id: int
     nav_path: Path | None
     btid_paths: dict[str, Path]
+    ublk_path: Path | None = None
 
     @property
     def key(self) -> MapKey:
@@ -409,6 +466,34 @@ class GameCacheSet:
             surface=surface,
             samples=samples,
             uid=self.uid,
+        )
+
+    def to_dual_surface_world_grid(
+        self,
+        grid: WorldGrid | None = None,
+        *,
+        height_samples: int = 1,
+        vertex_aligned: bool = False,
+    ) -> "GameCacheWorld":
+        """只读加载双面 5cm (Surface_0 + Surface_1) 世界栅格，自动适配 208x192 扩建岛屿。"""
+        if self.nav_path is None:
+            raise GameCacheFormatError(f"缓存集 {self.prefix} 缺少 navmesh 文件")
+        resolved_grid = self.infer_world_grid(surface=0) if grid is None else grid
+        polygons, nav = rasterize_dual_surface_navmesh(
+            self.nav_path.read_bytes(),
+            resolved_grid,
+            key=self.key,
+            height_samples=height_samples,
+            vertex_aligned=vertex_aligned,
+        )
+        layer_masks = build_btid_masks(self.btid_paths, resolved_grid, key=self.key)
+        return GameCacheWorld(
+            grid=resolved_grid,
+            key=self.key,
+            uid=self.uid,
+            polygons=polygons,
+            nav=nav,
+            layers=layer_masks,
         )
 
 
@@ -874,6 +959,7 @@ def discover_game_cache(root: Path | str | None = None) -> list[GameCacheSet]:
                 layer = btid_match.group(3).rsplit("_", 1)[-1]
                 layers.setdefault((uid, scene, map_id), {})[layer] = btid
 
+    ublk_by_key = _discover_ublk_paths(base)
     all_keys = sorted(set(nav_paths) | set(layers), key=lambda k: (k[0], k[1], k[2]))
     sets: list[GameCacheSet] = []
     for uid, scene, map_id in all_keys:
@@ -885,9 +971,165 @@ def discover_game_cache(root: Path | str | None = None) -> list[GameCacheSet]:
                 map_id=map_id,
                 nav_path=nav_paths.get((uid, scene, map_id)),
                 btid_paths=dict(sorted(layers.get((uid, scene, map_id), {}).items())),
+                ublk_path=ublk_by_key.get((uid, scene, map_id)),
             )
         )
     return sets
+
+
+def _discover_ublk_paths(base: Path) -> dict[tuple[str, int, int], Path]:
+    """只读扫描 SceneCache/SceneUgcCache/*.cache 头部，按 (uid, scene, map_id) 取最新 UBLK 文件。"""
+    ugc_dir = base / "SceneCache" / "SceneUgcCache"
+    if not ugc_dir.is_dir():
+        return {}
+    result: dict[tuple[str, int, int], Path] = {}
+    stamps: dict[tuple[str, int, int], int] = {}
+    try:
+        files = list(ugc_dir.rglob("*.cache"))
+    except OSError:
+        return {}
+    for path in files:
+        try:
+            stat = path.stat()
+            if stat.st_size < 40:
+                continue
+            with path.open("rb") as stream:
+                raw = stream.read(40)
+        except OSError:
+            continue
+        if len(raw) < 40 or raw[:4] != UBLK_MAGIC:
+            continue
+        map_id, scene, uid_int = struct.unpack_from("<III", raw, 4)
+        cache_key = (str(uid_int), int(scene), int(map_id))
+        mtime = int(stat.st_mtime_ns)
+        if cache_key not in stamps or mtime > stamps[cache_key]:
+            stamps[cache_key] = mtime
+            result[cache_key] = path
+    return result
+
+
+def read_nvdb_surface_count(data: bytes | bytearray | memoryview) -> int:
+    """读取 NVDB 二进制头中的 surface 数量；头部不合法时返回 0。"""
+    view = _byte_view(data)
+    if len(view) < NVDB_HEADER_BYTES or bytes(view[:4]) != NVDB_MAGIC:
+        return 0
+    return int(struct.unpack_from("<I", view, 16)[0])
+
+
+def _rasterize_walkable_voxels(
+    polygons: Sequence[NavPolygon],
+    grid: WorldGrid,
+    samples: int,
+    *,
+    vertex_aligned: bool = False,
+) -> U8Array:
+    sh = grid.height * samples
+    sw = grid.width * samples
+    shift = 0.5 if vertex_aligned else 0.0
+    mask = np.zeros((sh, sw), dtype=np.uint8)
+    for poly in polygons:
+        verts = poly.vertices
+        pts = np.empty((len(verts), 2), dtype=np.int32)
+        for idx, (vx, _vy, vz) in enumerate(verts):
+            ex, ey = grid.world_to_cell_edge(vx, vz)
+            pts[idx, 0] = int(round((ex + shift) * samples - 0.5))
+            pts[idx, 1] = int(round((ey + shift) * samples - 0.5))
+        cv2.fillPoly(mask, [pts], (1,))
+    return mask
+
+
+def _compute_voxel_cell_coverage(voxel_mask: U8Array, rows: int, cols: int, samples: int) -> F32Array:
+    reshaped = voxel_mask.reshape(rows, samples, cols, samples)
+    return reshaped.mean(axis=(1, 3), dtype=np.float32)
+
+
+def _build_subcell_collider_map(
+    v0: U8Array,
+    v1: U8Array | None,
+    grid: WorldGrid,
+) -> U8Array:
+    samples = DUAL_SURFACE_VOXEL_SAMPLES
+    sub_scale = DUAL_SURFACE_SUBCELL_SCALE
+    block = samples // sub_scale
+    out_h = grid.height * sub_scale
+    out_w = grid.width * sub_scale
+    holes0 = (v0 == 0).reshape(out_h, block, out_w, block).sum(axis=(1, 3))
+    out = np.zeros((out_h, out_w), dtype=np.uint8)
+    if v1 is not None:
+        holes1 = (v1 == 0).reshape(out_h, block, out_w, block).sum(axis=(1, 3))
+        out[holes1 >= 5] = 1
+    out[holes0 >= 3] = 2
+    return out
+
+
+def rasterize_dual_surface_navmesh(
+    nvdb_data: bytes | bytearray | memoryview,
+    grid: WorldGrid,
+    *,
+    key: MapKey | tuple[int, int] | None = None,
+    height_samples: int = 1,
+    vertex_aligned: bool = False,
+) -> tuple[tuple[NavPolygon, ...], NavGrid]:
+    """解析 Surface_0 (0.13m) 与可选 Surface_1 (0.20m)，输出 5cm 体素双面 NavGrid。"""
+    s0_polys = parse_nvdb(nvdb_data, surface=0, key=key)
+    if not s0_polys:
+        raise GameCacheFormatError("Navmesh Surface_0 is empty.")
+    base_grid = rasterize_navmesh(s0_polys, grid, samples=height_samples)
+    v0 = _rasterize_walkable_voxels(
+        s0_polys, grid, DUAL_SURFACE_VOXEL_SAMPLES, vertex_aligned=vertex_aligned
+    )
+    cov0 = _compute_voxel_cell_coverage(v0, grid.height, grid.width, DUAL_SURFACE_VOXEL_SAMPLES)
+
+    v1: U8Array | None = None
+    cov1: F32Array | None = None
+    if read_nvdb_surface_count(nvdb_data) >= 2:
+        s1_polys = parse_nvdb(nvdb_data, surface=1, key=key)
+        if not s1_polys:
+            raise GameCacheFormatError("Navmesh Surface_1 is empty.")
+        v1 = _rasterize_walkable_voxels(
+            s1_polys, grid, DUAL_SURFACE_VOXEL_SAMPLES, vertex_aligned=vertex_aligned
+        )
+        cov1 = _compute_voxel_cell_coverage(v1, grid.height, grid.width, DUAL_SURFACE_VOXEL_SAMPLES)
+
+    sub_map = _build_subcell_collider_map(v0, v1, grid)
+    nav = NavGrid(
+        height=base_grid.height,
+        flags=base_grid.flags,
+        coverage=cov0,
+        samples=height_samples,
+        surface1_coverage=cov1,
+        subcell_collider_map=sub_map,
+        subcell_scale=DUAL_SURFACE_SUBCELL_SCALE,
+    )
+    return tuple(s0_polys), nav
+
+
+def load_dual_surface_game_cache_set(
+    nav_path: Path | str,
+    btid_paths: Mapping[str, Path | str] | Sequence[Path | str],
+    grid: WorldGrid | None = None,
+    *,
+    key: MapKey | tuple[int, int] | None = None,
+    uid: str = "",
+) -> GameCacheWorld:
+    """只读加载双面 5cm NVDB + BTID 缓存集。"""
+    resolved_grid = WorldGrid.expanded_island() if grid is None else grid
+    nav_file = Path(nav_path)
+    polygons, nav = rasterize_dual_surface_navmesh(
+        nav_file.read_bytes(),
+        resolved_grid,
+        key=key,
+    )
+    layer_masks = build_btid_masks(btid_paths, resolved_grid, key=key)
+    map_key = _coerce_key(key) or _key_from_name(nav_file.name)
+    return GameCacheWorld(
+        grid=resolved_grid,
+        key=map_key,
+        uid=str(uid),
+        polygons=polygons,
+        nav=nav,
+        layers=layer_masks,
+    )
 
 
 def load_game_cache_set(

@@ -28,6 +28,7 @@ from .terrain_cost import (
 
 
 if TYPE_CHECKING:
+    from .game_cache_perception import TerrainSnapshot
     from .weighted_grid import WeightedTraversableGrid
 
 
@@ -425,8 +426,97 @@ def build_weighted_grid_from_panorama(
 
 
 
+def build_weighted_grid_from_terrain_snapshot(
+    snapshot: "TerrainSnapshot",
+    *,
+    pano_size: tuple[int, int] | None = None,
+    resolution_px: int = 16,
+    cliff_cost: float = 2.5,
+) -> "WeightedTraversableGrid":
+    """基于缓存 ``TerrainSnapshot`` 与 ``RichCachePerception`` 直接构建加权可行走栅格。
+
+    用 NVDB/BTID/UBLK 精确高程、双面 5cm 硬碰撞、屋檐禁落圈、瀑布口与内陆水体替代
+    脆弱的视觉亮度悬崖猜想，同时保持与 ``WeightedTraversableGrid`` 完全同构。
+    """
+    from .weighted_grid import WeightedTraversableGrid
+
+    rows, cols = snapshot.shape
+    res = max(1, int(resolution_px))
+    pano_w, pano_h = (cols * res, rows * res) if pano_size is None else (int(pano_size[0]), int(pano_size[1]))
+
+    cost = np.ones((rows, cols), dtype=np.float32)
+    jump = np.zeros((rows, cols), dtype=np.uint8)
+    tcode = np.full((rows, cols), TERRAIN_FLAT, dtype=np.uint8)
+
+    perception = snapshot.perception
+    coast = snapshot.coast_geometry
+
+    # 1. 软代价叠加（花田缓冲 0.15、Surface_1 软净空 1.5、家具先验 6、屋檐禁落圈 24）。
+    soft_add = np.maximum(np.float32(0.0), np.asarray(perception.soft_costs, dtype=np.float32))
+    cost = cost + soft_add
+
+    # 2. 悬崖与瀑布口分类：单层矮崖保留跳越代价，陡崖/瀑布口封为不可通行。
+    elev = snapshot.land_elevation.astype(np.int16)
+    max_nb = cv2.dilate(elev, np.ones((3, 3), dtype=np.uint8))
+    min_nb = cv2.erode(elev, np.ones((3, 3), dtype=np.uint8))
+    steep_cliff = snapshot.cliff_mask & (((max_nb - min_nb) >= 2) | snapshot.waterfall_spouts)
+    low_cliff = snapshot.cliff_mask & (~steep_cliff)
+
+    cost[low_cliff] = np.float32(cliff_cost)
+    jump[low_cliff] = 1
+    tcode[low_cliff] = TERRAIN_CLIFF_1
+
+    cost[steep_cliff] = np.float32(np.inf)
+    jump[steep_cliff] = 0
+    tcode[steep_cliff] = TERRAIN_CLIFF_HIGH
+
+    # 3. 不可通行水域（深海 + 内陆水体 + 码头禁区）与硬碰撞体（建筑/树干/护栏）。
+    water_blocked = coast.ocean | snapshot.inland_water | coast.dock_mask
+    cost[water_blocked] = np.float32(np.inf)
+    jump[water_blocked] = 0
+    tcode[water_blocked] = TERRAIN_WATER_DEEP
+
+    hard_blocked = perception.hard_colliders | ((~snapshot.walkable) & (~water_blocked) & (~snapshot.cliff_mask))
+    cost[hard_blocked] = np.float32(np.inf)
+    jump[hard_blocked] = 0
+    tcode[hard_blocked] = TERRAIN_BUILDING
+
+    # 4. 可涉水浅滩与花田强制保持可通行。
+    shoal_ok = coast.shallow_shoal & (~hard_blocked) & (~coast.dock_mask)
+    cost[shoal_ok] = np.float32(1.2)
+    tcode[shoal_ok] = TERRAIN_FLAT
+
+    # 屋檐禁落圈严禁作为跳落点（保留高软代价以允许门口脱困）。
+    jump[perception.building_perimeter] = 0
+
+    _apply_hazard_soft_buffer(cost, jump, tcode, edge_cost=2.2, corridor_cost=4.5)
+
+    return WeightedTraversableGrid(
+        cost=cost,
+        jump_mask=jump,
+        terrain_code=tcode,
+        resolution_px=res,
+        pano_w=pano_w,
+        pano_h=pano_h,
+        meta={
+            "source": snapshot.source,
+            "cache_backed": True,
+            "ublk_enabled": snapshot.ublk is not None,
+            "cliff_1_cells": int(np.count_nonzero(tcode == TERRAIN_CLIFF_1)),
+            "cliff_high_cells": int(np.count_nonzero(tcode == TERRAIN_CLIFF_HIGH)),
+            "deep_water_cells": int(np.count_nonzero(tcode == TERRAIN_WATER_DEEP)),
+            "building_cells": int(np.count_nonzero(tcode == TERRAIN_BUILDING)),
+            "building_perimeter_cells": int(np.count_nonzero(perception.building_perimeter)),
+            "flower_cells": int(np.count_nonzero(perception.flowers)),
+            "surface1_clearance_cells": int(np.count_nonzero(perception.surface1_clearance)),
+            "shallow_shoal_cells": int(np.count_nonzero(coast.shallow_shoal)),
+        },
+    )
+
+
 __all__ = [
     "_detect_cliffs_relative", "_downsample_ratio", "_extract_water_and_bridge", "_iter_bbox",
-    "_split_narrow_and_wide_water", "capture_building_mask", "decode_building_mask",
-    "build_weighted_grid_from_panorama", "encode_building_mask",
+    "_split_narrow_and_wide_water", "build_weighted_grid_from_panorama",
+    "build_weighted_grid_from_terrain_snapshot", "capture_building_mask",
+    "decode_building_mask", "encode_building_mask",
 ]
