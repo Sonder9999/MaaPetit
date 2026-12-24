@@ -7,6 +7,7 @@ mod core_bridge;
 mod mac_update;
 mod photo_album;
 mod recording_files;
+mod review_probe;
 pub(crate) mod task_video;
 pub(crate) mod minimap;
 mod minimap_logic;
@@ -290,5 +291,7 @@ pub(super) fn handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         // 匿名遥测命令
         core_bridge::telemetry_init,
         core_bridge::telemetry_set_enabled,
+        // 仅本地 Review 探针（不入上游 PR）
+        review_probe::run_map_review_probe,
     ]
 }

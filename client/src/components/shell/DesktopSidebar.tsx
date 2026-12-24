@@ -19,6 +19,7 @@ import { SelectionIndicator } from '@/components/ui/SelectionIndicator';
 import { Tooltip } from '@/components/ui/Tooltip';
 import { MinimapToolbarButtons } from '../MinimapToolbarButtons';
 import { IslandToolbarButton } from '../IslandToolbarButton';
+import { MapReviewToolbarButton } from '../MapReviewModal';
 import { TopBarUpdateIndicator } from '../TopBarUpdateIndicator';
 import { IntegrityBadge } from './IntegrityNotice';
 import { WindowPinControl } from './WindowPinControl';
@@ -361,6 +362,7 @@ export function DesktopSidebar({ dialogueHotkey }: { dialogueHotkey: string }) {
             <>
               <IslandToolbarButton />
               <MinimapToolbarButtons placement="sidebar" collapsed={collapsed} />
+              <MapReviewToolbarButton />
               <WindowPinControl collapsed={collapsed} />
             </>
           )}
