@@ -6,8 +6,9 @@
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import cv2
 import numpy as np
@@ -21,6 +22,16 @@ from .game_cache import (
     GameCacheSet, GameCacheWorld, WorldGrid, default_game_cache_root,
     discover_game_cache,
 )
+from .game_cache_perception import (
+    TerrainSnapshot, ZONE_BEACH, ZONE_GRASS, fuse_game_cache_to_snapshot,
+)
+from .game_cache_registration import (
+    MODE_FULL_FOUR_EDGE,
+    MODE_SOUTH_COAST_DOCK_FALLBACK,
+    MapWorldAlignment,
+    align_world_to_snapshot,
+)
+from .game_cache_ublk import try_parse_ublk_file
 
 _WORLD_CHUNK_SIZE = 16
 _DEFAULT_SCENE = 2
@@ -372,7 +383,156 @@ def _draw_grid(image: Frame, xs: tuple[float, ...], ys: tuple[float, ...]) -> No
         cv2.line(image, (0, int(round(y))), (w - 1, int(round(y))), (0, 210, 0), 1)
 
 
+ViewLayerKind = Literal["cache", "scan"]
+
+
+@dataclass(frozen=True, slots=True)
+class MapViewIndex:
+    """单图层（缓存层或扫图层）统一视图索引。"""
+
+    kind: ViewLayerKind
+    image: Frame
+    grid: ChunkGrid
+    cell_px: int
+    available: bool = True
+    metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class MapFusionViews:
+    """统一输出 ``TerrainSnapshot`` + 扫描融合元数据 + 缓存层/扫图层双视图索引。"""
+
+    snapshot: TerrainSnapshot
+    world_grid: WorldGrid
+    cache_view: MapViewIndex
+    scan_view: MapViewIndex | None
+    alignment: MapWorldAlignment | None
+    fusion_meta: dict[str, Any] = field(default_factory=dict)
+
+    def get_view(self, preferred: ViewLayerKind = "scan") -> MapViewIndex:
+        if preferred == "scan" and self.scan_view is not None and self.scan_view.available:
+            return self.scan_view
+        return self.cache_view
+
+    def available_views(self) -> tuple[ViewLayerKind, ...]:
+        if self.scan_view is not None and self.scan_view.available:
+            return ("cache", "scan")
+        return ("cache",)
+
+
+def render_snapshot_cache_image(snapshot: TerrainSnapshot, *, cell_px: int = 16) -> tuple[Frame, ChunkGrid]:
+    """将 ``TerrainSnapshot`` 渲染为带高程/水体/屋檐/浅滩语义的缓存底图与同构 ``ChunkGrid``。"""
+    px = max(1, int(cell_px))
+    rows, cols = snapshot.shape
+    image = np.full((rows * px, cols * px, 3), (62, 58, 50), dtype=np.uint8)
+
+    layer_colors = (
+        (snapshot.coast_ground == ZONE_GRASS, (86, 138, 86)),
+        (snapshot.coast_ground == ZONE_BEACH, (150, 205, 225)),
+        (snapshot.coast_geometry.shallow_shoal, (170, 195, 135)),
+        (snapshot.inland_water, (166, 142, 82)),
+        (snapshot.cliff_mask, (112, 112, 122)),
+        (snapshot.road_grid != 0, (186, 178, 160)),
+        (snapshot.perception.flowers, (116, 168, 120)),
+        (snapshot.perception.hard_colliders, (90, 90, 148)),
+    )
+    for mask, color in layer_colors:
+        if np.any(mask):
+            big = np.repeat(np.repeat(mask, px, axis=0), px, axis=1)
+            image[big] = color
+
+    xs = tuple(float(i * _WORLD_CHUNK_SIZE * px) for i in range(grid_count_x(snapshot.grid) + 1))
+    ys = tuple(float(i * _WORLD_CHUNK_SIZE * px) for i in range(grid_count_y(snapshot.grid) + 1))
+    _draw_grid(image, xs, ys)
+    chunk_grid = ChunkGrid(xs, ys, _WORLD_CHUNK_SIZE * px, _WORLD_CHUNK_SIZE * px, _WORLD_CHUNK_SIZE)
+    return image, chunk_grid
+
+
+def load_terrain_snapshot_from_cache(
+    root: Path | str | None = None,
+    *,
+    uid: str = "",
+    scene: int | None = _DEFAULT_SCENE,
+    map_id: int | None = None,
+) -> tuple[TerrainSnapshot, GameCacheSet]:
+    """只读发现并加载双面 5cm NVDB + BTID + UBLK 融合后的 ``TerrainSnapshot``。"""
+    chosen = select_cache_set(root, uid=uid, scene=scene, map_id=map_id)
+    if chosen is None:
+        raise FileNotFoundError(f"未找到可用的 BTID/NVDB 缓存：{root or default_game_cache_root()}")
+    world = chosen.to_dual_surface_world_grid()
+    ublk = try_parse_ublk_file(chosen.ublk_path, world.grid) if chosen.ublk_path is not None else None
+    snapshot = fuse_game_cache_to_snapshot(world, ublk=ublk)
+    return snapshot, chosen
+
+
+def build_fused_map_views(
+    snapshot: TerrainSnapshot,
+    scan_bundle: FlatMapBundle | None = None,
+    *,
+    valid_mask: Frame | None = None,
+    cell_px: int = 16,
+) -> MapFusionViews:
+    """构建缓存层/扫图层双视图索引与融合元数据；扫图对齐失败时自动降级为纯缓存视图。"""
+    cache_img, cache_cg = render_snapshot_cache_image(snapshot, cell_px=cell_px)
+    cache_view = MapViewIndex(
+        kind="cache",
+        image=cache_img,
+        grid=cache_cg,
+        cell_px=max(1, int(cell_px)),
+        available=True,
+        metadata={"source": snapshot.source, "ublk_enabled": snapshot.ublk is not None},
+    )
+
+    alignment: MapWorldAlignment | None = None
+    scan_view: MapViewIndex | None = None
+    if scan_bundle is not None and scan_bundle.grid is not None and scan_bundle.image.size > 0:
+        alignment = align_world_to_snapshot(
+            scan_bundle.image, scan_bundle.grid, snapshot, valid_mask=valid_mask
+        )
+        if alignment is not None:
+            rect_scan, _ = rectify_to_square_chunks(
+                scan_bundle.image, alignment.aligned_grid, cell_px=cell_px, valid_mask=valid_mask
+            )
+            scan_view = MapViewIndex(
+                kind="scan",
+                image=rect_scan,
+                grid=cache_cg,
+                cell_px=max(1, int(cell_px)),
+                available=True,
+                metadata=alignment.to_meta(),
+            )
+
+    fusion_meta: dict[str, Any] = {
+        "world_grid": world_grid_meta(snapshot.grid),
+        "snapshot": snapshot.summarize(),
+        "alignment": None if alignment is None else alignment.to_meta(),
+        "views": list(("cache", "scan") if scan_view is not None else ("cache",)),
+    }
+    return MapFusionViews(
+        snapshot=snapshot,
+        world_grid=snapshot.grid,
+        cache_view=cache_view,
+        scan_view=scan_view,
+        alignment=alignment,
+        fusion_meta=fusion_meta,
+    )
+
+
 __all__ = [
-    "align_chunk_grid_to_world", "attach_game_cache", "build_cache_bundle",
-    "flat_cell_to_world", "select_cache_set", "world_grid_meta",
+    "MODE_FULL_FOUR_EDGE",
+    "MODE_SOUTH_COAST_DOCK_FALLBACK",
+    "MapFusionViews",
+    "MapViewIndex",
+    "MapWorldAlignment",
+    "ViewLayerKind",
+    "align_chunk_grid_to_world",
+    "align_world_to_snapshot",
+    "attach_game_cache",
+    "build_cache_bundle",
+    "build_fused_map_views",
+    "flat_cell_to_world",
+    "load_terrain_snapshot_from_cache",
+    "render_snapshot_cache_image",
+    "select_cache_set",
+    "world_grid_meta",
 ]
