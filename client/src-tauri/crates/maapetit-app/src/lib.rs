@@ -22,6 +22,12 @@ pub fn check_entry(project: &AppConfigState, entry: &str, group: bool) -> Result
     if entry == options::START_GAME_ENTRY && !group {
         return Err("启动游戏任务不支持在运行中追加，请停止当前任务后调整顺序重新启动".into());
     }
+    if matches!(
+        entry,
+        "MaaPetit_MapPlayerLocate" | "MaaPetit_MinimapGoto" | "MaaPetit_CoastalRouteTest"
+    ) {
+        return Ok(());
+    }
     let developer = entry == "MaaPetit_RouteTest"
         || project.project().is_some_and(|pi| {
             pi.tasks

@@ -35,18 +35,20 @@ def _find_latest_island_pano(data_dir: Path | None) -> tuple[Path | None, dict[s
     candidates: list[Path] = []
     search_roots = []
     if data_dir is not None:
+        search_roots.append(data_dir / "cache" / "islands")
         search_roots.append(data_dir / "island_cache")
         search_roots.append(data_dir)
+    search_roots.append(Path.cwd() / "cache" / "islands")
     search_roots.append(Path.cwd() / "data" / "island_cache")
     for root in search_roots:
         if root.is_dir():
-            candidates.extend(root.rglob("pano.png"))
-            candidates.extend(root.rglob("panorama.png"))
+            for pat in ("pano_rect.png", "pano.png", "panorama.png"):
+                candidates.extend(root.rglob(pat))
     if not candidates:
         return None, {}
     latest = max(candidates, key=lambda p: p.stat().st_mtime)
     meta: dict[str, Any] = {}
-    for meta_name in ("meta.json", "island.json", "manifest.json"):
+    for meta_name in ("meta.json", "island.json", "manifest.json", "calibration.json"):
         mp = latest.parent / meta_name
         if mp.is_file():
             try:

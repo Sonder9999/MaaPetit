@@ -173,9 +173,10 @@ function App() {
   // MIN_WINDOW_WIDTH/HEIGHT(800×500) 约束；壳层内部没有横向滚动兜底。
   // 侧边栏展开态在宽窗与窄窗恒为 180px（maapetit.css 的 959px / 1179px 断点只收窄
   // 队列宽度与页边距），因此跨断点缩放时展开态宽度不会跳变，导航名称也不会被截断。
+  const SUPPRESS_REVIEW_MODALS = true;
   const globalModals = (
     <>
-      {projectInterface?.welcome && setupVersion >= SETUP_VERSION && (
+      {!SUPPRESS_REVIEW_MODALS && projectInterface?.welcome && setupVersion >= SETUP_VERSION && (
         <Suspense
           fallback={<div className="fixed inset-0 z-50 pointer-events-none" aria-hidden />}
         >
@@ -183,25 +184,25 @@ function App() {
         </Suspense>
       )}
 
-      {projectInterface && setupVersion < SETUP_VERSION && (
+      {!SUPPRESS_REVIEW_MODALS && projectInterface && setupVersion < SETUP_VERSION && (
         <Suspense fallback={<div className="fixed inset-0 z-50 pointer-events-none" aria-hidden />}>
           <LazyFirstRunSetup />
         </Suspense>
       )}
 
-      {projectInterface && setupVersion >= SETUP_VERSION && !onboardingCompleted && (
+      {!SUPPRESS_REVIEW_MODALS && projectInterface && setupVersion >= SETUP_VERSION && !onboardingCompleted && (
         <Suspense fallback={null}>
           <LazyOnboardingOverlay />
         </Suspense>
       )}
 
-      {(showInstallConfirmModal || installStatus === 'installing') && (
+      {!SUPPRESS_REVIEW_MODALS && (showInstallConfirmModal || installStatus === 'installing') && (
         <Suspense fallback={null}>
           <LazyInstallConfirmModal />
         </Suspense>
       )}
 
-      {showVCRedistModal && (
+      {!SUPPRESS_REVIEW_MODALS && showVCRedistModal && (
         <Suspense fallback={null}>
           <LazyVCRedistModal
             show={showVCRedistModal}
@@ -210,7 +211,7 @@ function App() {
         </Suspense>
       )}
 
-      {showBadPathModal && (
+      {!SUPPRESS_REVIEW_MODALS && showBadPathModal && (
         <Suspense fallback={null}>
           <LazyBadPathModal show={showBadPathModal} type={badPathType} />
         </Suspense>
@@ -232,7 +233,7 @@ function App() {
 
   const desktopTopBanner = (
     <>
-      {versionWarning && (
+      {!SUPPRESS_REVIEW_MODALS && versionWarning && (
         <Suspense fallback={null}>
           <LazyVersionWarningModal
             current={versionWarning.current}
@@ -241,7 +242,7 @@ function App() {
           />
         </Suspense>
       )}
-      {canShowIntegrityBanner && <IntegrityBanner />}
+      {!SUPPRESS_REVIEW_MODALS && canShowIntegrityBanner && <IntegrityBanner />}
     </>
   );
 

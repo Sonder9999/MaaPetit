@@ -1,5 +1,6 @@
 /** Temporary local PR Review panel (dev/review-release only; excluded from upstream PRs). */
 import { useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import {
   FlaskConical,
@@ -39,7 +40,7 @@ interface CachedIslandSummary {
 
 const PROBE_ACTIONS = [
   { id: 'cache_read', label: '查看 PR3 缓存读取', desc: '208x192 扩建岛屿 + UBLK 地形预览', icon: Database },
-  { id: 'cache_scan_fusion', label: '查看 PR3 缓存x扫图融合', desc: '双模式世界配准与双视图叠图', icon: Layers },
+  { id: 'cache_scan_fusion', label: '查看 PR3 缓存×扫图融合', desc: '双模式世界配准与双视图叠图', icon: Layers },
   { id: 'map_scan', label: '查看 PR1 扫图梯度', desc: 'Sobel 梯度特征与最新扫图质量', icon: ScanLine },
   { id: 'map_localization', label: '查看 PR2 地标锚点', desc: '海岸/码头固定地标锚点预览', icon: Compass },
 ] as const;
@@ -87,7 +88,7 @@ export function MapReviewToolbarButton() {
     if (liveTask) return;
     setError(null);
     setLiveTask(taskId);
-    setLiveStatus(`正在连接游戏并执行「${label}」...（可直接切回游戏观察，随时点停止）`);
+    setLiveStatus(`正在连接游戏并执行「${label}」...`);
     const abort = new AbortController();
     abortRef.current = abort;
     try {
@@ -139,7 +140,6 @@ export function MapReviewToolbarButton() {
         setError('当前还没有已扫描的岛屿地图缓存。请先点击「PR1 实机地图扫描」扫完一次岛图，再点实机寻路！');
         return;
       }
-      // Pick a safe inland test point near the central 35%-65% region of the panorama
       const rx = Math.round(targetIsland.pano_w * (0.35 + Math.random() * 0.3));
       const ry = Math.round(targetIsland.pano_h * (0.35 + Math.random() * 0.3));
 
@@ -158,7 +158,7 @@ export function MapReviewToolbarButton() {
       });
 
       setLiveStatus(
-        `PR5 实机寻路已启动：目标岛屿 ${targetIsland.planet_name || targetIsland.island_id}，随机目标点 (${rx}, ${ry})。已同步打开小地图悬浮窗（也可以直接在小地图里点任意位置改目标）。`,
+        `PR5 实机寻路已启动：目标岛屿 ${targetIsland.planet_name || targetIsland.island_id}，随机目标点 (${rx}, ${ry})。已同步打开小地图悬浮窗。`,
       );
       await startMinimapNavigation();
       setLiveStatus(`PR5 实机寻路任务已结束（目标 (${rx}, ${ry})）。`);
@@ -185,57 +185,98 @@ export function MapReviewToolbarButton() {
     }
   };
 
-  return (
-    <>
-      <Tooltip content="PR Review 实机测试与结果审查面板（仅本地验收，不入 PR）">
-        <button
-          type="button"
-          onClick={() => setOpen(true)}
-          aria-label="PR Review 面板"
-          className={clsx(
-            'size-8 max-w-full rounded-md inline-flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-accent',
-            open
-              ? 'text-accent bg-[var(--mp-accent-soft)]'
-              : 'text-text-secondary hover:bg-bg-hover hover:text-text-primary',
-          )}
-        >
-          <FlaskConical className="size-[17px]" aria-hidden="true" />
-        </button>
-      </Tooltip>
-
-      {open && (
+  const modalContent = open
+    ? createPortal(
         <div
-          className="fixed inset-0 z-[90] flex items-center justify-center bg-black/55 p-4"
+          style={{
+            position: 'fixed',
+            inset: 0,
+            zIndex: 9999,
+            backgroundColor: 'rgba(10, 13, 20, 0.72)',
+            backdropFilter: 'blur(4px)',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            padding: '20px',
+          }}
           onClick={() => setOpen(false)}
         >
           <div
-            className="w-full max-w-4xl max-h-[88vh] flex flex-col rounded-xl border border-border-default bg-bg-surface text-text-primary shadow-2xl overflow-hidden"
+            style={{
+              width: '100%',
+              maxWidth: '960px',
+              maxHeight: '88vh',
+              backgroundColor: '#161923',
+              color: '#e6eaf2',
+              border: '1px solid rgba(255, 255, 255, 0.12)',
+              borderRadius: '14px',
+              boxShadow: '0 24px 60px rgba(0, 0, 0, 0.55)',
+              display: 'flex',
+              flexDirection: 'column',
+              overflow: 'hidden',
+            }}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-center justify-between px-4 py-3 border-b border-border-default bg-bg-chrome">
-              <div className="flex items-center gap-2">
-                <FlaskConical className="size-4 text-accent" />
-                <span className="font-semibold text-sm">MaaPetit 地图 / 寻路 PR 实机 Review 面板</span>
-                <span className="px-2 py-0.5 text-[11px] rounded-full bg-amber-500/15 text-amber-500 font-medium">
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                padding: '14px 18px',
+                backgroundColor: '#1e2230',
+                borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
+              }}
+            >
+              <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                <FlaskConical className="size-4 text-sky-400" />
+                <span style={{ fontWeight: 600, fontSize: '14px', color: '#f8fafc' }}>
+                  MaaPetit 地图 / 寻路 PR 实机 Review 面板
+                </span>
+                <span
+                  style={{
+                    padding: '2px 8px',
+                    fontSize: '11px',
+                    borderRadius: '999px',
+                    backgroundColor: 'rgba(245, 158, 11, 0.16)',
+                    color: '#fbbf24',
+                    fontWeight: 500,
+                  }}
+                >
                   仅本地验收 · 合并 PR 时不含此面板
                 </span>
               </div>
               <button
                 type="button"
                 onClick={() => setOpen(false)}
-                className="p-1 rounded-md text-text-muted hover:text-text-primary hover:bg-bg-hover"
+                style={{
+                  padding: '5px',
+                  borderRadius: '6px',
+                  color: '#94a3b8',
+                  background: 'transparent',
+                  border: 'none',
+                  cursor: 'pointer',
+                }}
                 aria-label="关闭"
               >
                 <X className="size-4" />
               </button>
             </div>
 
-            <div className="p-4 space-y-3 border-b border-border-default">
+            <div
+              style={{
+                padding: '14px 18px',
+                backgroundColor: '#191d29',
+                borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '12px',
+              }}
+            >
               <div>
-                <div className="text-[11px] font-semibold text-text-muted mb-1.5">
+                <div style={{ fontSize: '11px', fontWeight: 600, color: '#94a3b8', marginBottom: '8px' }}>
                   实机操作游戏（直接连接游戏窗口执行）
                 </div>
-                <div className="flex flex-wrap gap-2">
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
                   <button
                     type="button"
                     disabled={liveTask !== null}
@@ -249,11 +290,12 @@ export function MapReviewToolbarButton() {
                         'cache_scan_fusion',
                       )
                     }
-                    className={clsx(
-                      'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors',
-                      'border-accent/50 bg-[var(--mp-accent-soft)] text-accent hover:opacity-90',
-                      liveTask !== null && 'opacity-50 cursor-not-allowed',
-                    )}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: '#2563eb',
+                      color: '#ffffff',
+                      border: '1px solid #3b82f6',
+                    }}
                   >
                     {liveTask === 'island_map_init' ? <Loader2 className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
                     <span>PR1 实机地图扫描（按 M 拼接）</span>
@@ -272,11 +314,12 @@ export function MapReviewToolbarButton() {
                         'map_localization',
                       )
                     }
-                    className={clsx(
-                      'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors',
-                      'border-accent/50 bg-[var(--mp-accent-soft)] text-accent hover:opacity-90',
-                      liveTask !== null && 'opacity-50 cursor-not-allowed',
-                    )}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: '#0284c7',
+                      color: '#ffffff',
+                      border: '1px solid #38bdf8',
+                    }}
                   >
                     {liveTask === 'map_player_locate' ? <Loader2 className="size-3.5 animate-spin" /> : <Compass className="size-3.5" />}
                     <span>PR2 实机 M 图定位</span>
@@ -286,11 +329,12 @@ export function MapReviewToolbarButton() {
                     type="button"
                     disabled={liveTask !== null}
                     onClick={() => void runRandomNavTest()}
-                    className={clsx(
-                      'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors',
-                      'border-emerald-500/50 bg-emerald-500/15 text-emerald-400 hover:opacity-90',
-                      liveTask !== null && 'opacity-50 cursor-not-allowed',
-                    )}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50"
+                    style={{
+                      backgroundColor: '#059669',
+                      color: '#ffffff',
+                      border: '1px solid #10b981',
+                    }}
                   >
                     {liveTask === 'nav_random' ? <Loader2 className="size-3.5 animate-spin" /> : <Navigation className="size-3.5" />}
                     <span>PR5 实机随机点寻路</span>
@@ -299,7 +343,12 @@ export function MapReviewToolbarButton() {
                   <button
                     type="button"
                     onClick={() => void toggleMinimapReview()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-border-default bg-bg-elevated hover:bg-bg-hover text-text-primary"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                    style={{
+                      backgroundColor: '#272c3f',
+                      color: '#e2e8f0',
+                      border: '1px solid rgba(255, 255, 255, 0.14)',
+                    }}
                   >
                     <MapIcon className="size-3.5" />
                     <span>PR4 切换小地图悬浮窗</span>
@@ -309,7 +358,12 @@ export function MapReviewToolbarButton() {
                     <button
                       type="button"
                       onClick={stopLiveTask}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border border-red-500/50 bg-red-500/15 text-red-400 hover:bg-red-500/25"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer"
+                      style={{
+                        backgroundColor: '#dc2626',
+                        color: '#ffffff',
+                        border: '1px solid #ef4444',
+                      }}
                     >
                       <Square className="size-3.5" />
                       <span>停止当前实机任务</span>
@@ -319,10 +373,10 @@ export function MapReviewToolbarButton() {
               </div>
 
               <div>
-                <div className="text-[11px] font-semibold text-text-muted mb-1.5">
+                <div style={{ fontSize: '11px', fontWeight: 600, color: '#94a3b8', marginBottom: '8px' }}>
                   产出结果 Review（读取最新缓存 / 扫图并预览图像与指标）
                 </div>
-                <div className="flex flex-wrap gap-2">
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: '8px' }}>
                   {PROBE_ACTIONS.map((item) => {
                     const Icon = item.icon;
                     const loading = busyMode === item.id;
@@ -334,13 +388,14 @@ export function MapReviewToolbarButton() {
                         disabled={busyMode !== null}
                         onClick={() => void runProbe(item.id)}
                         title={item.desc}
-                        className={clsx(
-                          'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors',
-                          active
-                            ? 'border-accent bg-[var(--mp-accent-soft)] text-accent'
-                            : 'border-border-default bg-bg-elevated hover:bg-bg-hover text-text-primary',
-                          busyMode !== null && 'opacity-60 cursor-wait',
-                        )}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium cursor-pointer disabled:opacity-50"
+                        style={{
+                          backgroundColor: active ? 'rgba(56, 189, 248, 0.18)' : '#232838',
+                          color: active ? '#7dd3fc' : '#e2e8f0',
+                          border: active
+                            ? '1px solid rgba(56, 189, 248, 0.55)'
+                            : '1px solid rgba(255, 255, 255, 0.12)',
+                        }}
                       >
                         {loading ? <Loader2 className="size-3.5 animate-spin" /> : <Icon className="size-3.5" />}
                         <span>{item.label}</span>
@@ -351,71 +406,138 @@ export function MapReviewToolbarButton() {
               </div>
             </div>
 
-            <div className="p-4 overflow-y-auto flex-1 space-y-3 text-xs">
+            <div
+              style={{
+                padding: '16px 18px',
+                overflowY: 'auto',
+                flex: 1,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '12px',
+                fontSize: '12px',
+                backgroundColor: '#141722',
+              }}
+            >
               {liveStatus && (
-                <div className="px-3 py-2 rounded-lg bg-bg-elevated border border-accent/30 text-text-primary">
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: '8px',
+                    backgroundColor: 'rgba(56, 189, 248, 0.12)',
+                    border: '1px solid rgba(56, 189, 248, 0.35)',
+                    color: '#bae6fd',
+                  }}
+                >
                   {liveStatus}
                 </div>
               )}
               {error && (
-                <div className="px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400">
+                <div
+                  style={{
+                    padding: '10px 12px',
+                    borderRadius: '8px',
+                    backgroundColor: 'rgba(239, 68, 68, 0.14)',
+                    border: '1px solid rgba(239, 68, 68, 0.4)',
+                    color: '#fca5a5',
+                  }}
+                >
                   {error}
                 </div>
               )}
               {!result && !error && !liveStatus && (
-                <div className="py-10 text-center text-text-muted">
+                <div style={{ padding: '40px 0', textAlign: 'center', color: '#94a3b8' }}>
                   点击上方「实机操作游戏」按钮可直接驱动游戏执行扫图、定位与随机点寻路；点击下方「产出结果 Review」可随时查看缓存地形、融合叠图与指标。
                 </div>
               )}
               {result && (
                 <>
                   <div
-                    className={clsx(
-                      'px-3 py-2 rounded-lg border font-medium',
-                      result.ok
-                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-400'
-                        : 'bg-red-500/10 border-red-500/30 text-red-400',
-                    )}
+                    style={{
+                      padding: '10px 12px',
+                      borderRadius: '8px',
+                      fontWeight: 500,
+                      backgroundColor: result.ok ? 'rgba(16, 185, 129, 0.14)' : 'rgba(239, 68, 68, 0.14)',
+                      border: result.ok ? '1px solid rgba(16, 185, 129, 0.4)' : '1px solid rgba(239, 68, 68, 0.4)',
+                      color: result.ok ? '#6ee7b7' : '#fca5a5',
+                    }}
                   >
                     {result.summary}
                   </div>
 
                   {result.outputPath && (
-                    <div className="text-[11px] text-text-muted break-all">
+                    <div style={{ fontSize: '11px', color: '#94a3b8', wordBreak: 'break-all' }}>
                       导出文件：{result.outputPath}
                     </div>
                   )}
 
                   {(result.imageDataUrl || result.secondaryImageDataUrl) && (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <div
+                      style={{
+                        display: 'grid',
+                        gridTemplateColumns: result.secondaryImageDataUrl ? '1fr 1fr' : '1fr',
+                        gap: '12px',
+                      }}
+                    >
                       {result.imageDataUrl && (
-                        <div className="rounded-lg border border-border-default bg-black/20 p-2">
-                          <div className="text-[11px] text-text-muted mb-1">主视图预览</div>
+                        <div
+                          style={{
+                            borderRadius: '10px',
+                            border: '1px solid rgba(255, 255, 255, 0.1)',
+                            backgroundColor: '#0c0e14',
+                            padding: '10px',
+                          }}
+                        >
+                          <div style={{ fontSize: '11px', color: '#94a3b8', marginBottom: '6px' }}>主视图预览</div>
                           <img
                             src={result.imageDataUrl}
                             alt="Review primary preview"
-                            className="w-full max-h-[360px] object-contain rounded"
+                            style={{ width: '100%', maxHeight: '380px', objectFit: 'contain', borderRadius: '6px' }}
                           />
                         </div>
                       )}
                       {result.secondaryImageDataUrl && (
-                        <div className="rounded-lg border border-border-default bg-black/20 p-2">
-                          <div className="text-[11px] text-text-muted mb-1">对比视图（梯度 / 缓存底图）</div>
+                        <div
+                          style={{
+                            borderRadius: '10px',
+                            border: '1px solid rgba(255, 255, 255, 0.1)',
+                            backgroundColor: '#0c0e14',
+                            padding: '10px',
+                          }}
+                        >
+                          <div style={{ fontSize: '11px', color: '#94a3b8', marginBottom: '6px' }}>
+                            对比视图（梯度 / 缓存底图）
+                          </div>
                           <img
                             src={result.secondaryImageDataUrl}
                             alt="Review secondary preview"
-                            className="w-full max-h-[360px] object-contain rounded"
+                            style={{ width: '100%', maxHeight: '380px', objectFit: 'contain', borderRadius: '6px' }}
                           />
                         </div>
                       )}
                     </div>
                   )}
 
-                  <details open className="rounded-lg border border-border-default bg-bg-elevated p-3">
-                    <summary className="cursor-pointer font-medium text-text-secondary">
+                  <details
+                    open
+                    style={{
+                      borderRadius: '10px',
+                      border: '1px solid rgba(255, 255, 255, 0.1)',
+                      backgroundColor: '#1b1f2d',
+                      padding: '10px 12px',
+                    }}
+                  >
+                    <summary style={{ cursor: 'pointer', fontWeight: 500, color: '#cbd5e1' }}>
                       产出指标 JSON
                     </summary>
-                    <pre className="mt-2 text-[11px] leading-relaxed overflow-x-auto text-text-primary">
+                    <pre
+                      style={{
+                        marginTop: '8px',
+                        fontSize: '11px',
+                        lineHeight: 1.5,
+                        overflowX: 'auto',
+                        color: '#e2e8f0',
+                      }}
+                    >
                       {JSON.stringify(result.metrics, null, 2)}
                     </pre>
                   </details>
@@ -423,8 +545,29 @@ export function MapReviewToolbarButton() {
               )}
             </div>
           </div>
-        </div>
-      )}
+        </div>,
+        document.body,
+      )
+    : null;
+
+  return (
+    <>
+      <Tooltip content="PR Review 实机测试与结果审查面板（仅本地验收，不入 PR）">
+        <button
+          type="button"
+          onClick={() => setOpen(true)}
+          aria-label="PR Review 面板"
+          className={clsx(
+            'size-8 max-w-full rounded-md inline-flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-accent',
+            open
+              ? 'text-accent bg-[var(--mp-accent-soft)]'
+              : 'text-text-secondary hover:bg-bg-hover hover:text-text-primary',
+          )}
+        >
+          <FlaskConical className="size-[17px]" aria-hidden="true" />
+        </button>
+      </Tooltip>
+      {modalContent}
     </>
   );
 }
