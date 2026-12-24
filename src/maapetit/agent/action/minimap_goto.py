@@ -34,6 +34,7 @@ from maapetit.agent.navigation.models import GameWindowClosed
 from maapetit.agent.navigation.motion import JumpThrottler, pitch_to_top_down
 from maapetit.agent.navigation.odometry import StallDetector, VisualOdometry2D, scene_motion
 from maapetit.agent.navigation.pose_fusion import PoseConfig, PoseEstimator2D, reprobe_player_on_map
+from maapetit.agent.navigation.unstuck_camera import reset_camera_north_via_unstuck
 from maapetit.agent.navigation.weighted_grid import WeightedPath, WeightedTraversableGrid, weighted_astar_plan
 from maapetit.agent.registration import agent_action
 from maapetit.agent.task_control import TaskStopped

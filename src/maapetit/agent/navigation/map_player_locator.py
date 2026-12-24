@@ -37,8 +37,8 @@ CLEAR_TOL_Y: float = 0.14
 BLUR_TOL_X: float = 0.14
 BLUR_TOL_Y: float = 0.10
 STALL_MAD_THRESHOLD: float = 2.2
-MAX_LOCATE_STEPS: int = 28
-POST_PAN_SETTLE_S: float = 0.26
+MAX_LOCATE_STEPS: int = 12
+POST_PAN_SETTLE_S: float = 0.13
 
 # Safe central viewport crop (normalized x0, y0, x1, y1) for pan stall MAD check.
 SAFE_MAP_RECT: tuple[float, float, float, float] = (0.10, 0.12, 0.88, 0.66)
@@ -1468,19 +1468,73 @@ def _make_runtime_ocr_reader(
     return _reader
 
 
-def _zoom_map_to_max(runtime: Any, *, clicks: int = 8) -> Frame | None:
-    """点击 M 图左侧 `+` 按钮放大至最大平面倍率，消除星球曲面拱曲与边缘透视畸变。"""
-    click_fn = getattr(runtime, "click", None)
-    if not callable(click_fn) and not callable(getattr(runtime, "click_hud", None)):
+_ZOOM_SLIDER_ROI = (0.020, 0.335, 0.055, 0.585)
+_ZOOM_TRACK_TOP_Y = 0.3514
+_ZOOM_TRACK_BOTTOM_Y = 0.5202
+
+
+def estimate_map_zoom_fraction(frame_bgr: Frame) -> float | None:
+    """对齐 BPP MapZoomReader.EstimateZoomFraction：读取左侧黄色缩放条归一化比例（0=最小，1=最大）。"""
+    if not _is_valid_bgr(frame_bgr):
         return None
-    # 与 _flat_wasd._ZOOM_PLUS_CLICK = (0.036, 0.312) 对齐的 1280x720 归一化坐标 (46, 225)。
-    for _ in range(max(1, int(clicks))):
+    h, w = frame_bgr.shape[:2]
+    x0 = max(0, int(round(_ZOOM_SLIDER_ROI[0] * w)))
+    y0 = max(0, int(round(_ZOOM_SLIDER_ROI[1] * h)))
+    x1 = min(w, int(round(_ZOOM_SLIDER_ROI[2] * w)))
+    y1 = min(h, int(round(_ZOOM_SLIDER_ROI[3] * h)))
+    if x1 - x0 < 4 or y1 - y0 < 8:
+        return None
+    sub = frame_bgr[y0:y1, x0:x1]
+    hsv = cv2.cvtColor(sub, cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, np.array((15, 90, 75), dtype=np.uint8), np.array((34, 255, 255), dtype=np.uint8))
+    min_run = max(4, int(round(w * 0.010)))
+    row_counts = np.count_nonzero(mask, axis=1)
+    hits = np.flatnonzero(row_counts >= min_run)
+    if hits.size == 0:
+        return None
+    top_row = int(hits[0])
+    ny = (y0 + top_row) / float(h)
+    frac = (_ZOOM_TRACK_BOTTOM_Y - ny) / (_ZOOM_TRACK_BOTTOM_Y - _ZOOM_TRACK_TOP_Y)
+    return float(max(0.0, min(1.0, frac)))
+
+
+def _seek_map_zoom(runtime: Any, *, to_max: bool, max_steps: int = 12) -> Frame | None:
+    """对齐 BPP TwoStageMapLocalizer.SeekZoomEndpointAsync：优先滚轮快速缩放到最小/最大端并校验滑块。"""
+    target_ok = (lambda f: f >= 0.92) if to_max else (lambda f: f <= 0.08)
+    dy = 120 if to_max else -120
+    btn_xy = (46, 225) if to_max else (46, 405)
+    has_scroll = callable(getattr(runtime, "scroll_in_place", None))
+    has_click = callable(getattr(runtime, "click", None)) or callable(getattr(runtime, "click_hud", None))
+
+    frame = runtime.capture()
+    frac = estimate_map_zoom_fraction(frame)
+    if frac is not None and target_ok(frac):
+        return frame
+
+    for _ in range(max(1, int(max_steps))):
         if getattr(runtime, "stopped", False):
-            return None
-        click_hud(runtime, 46, 225, post_delay=0.09)
-    if callable(getattr(runtime, "sleep", None)):
-        runtime.sleep(0.22)
-    return runtime.capture()
+            return frame
+        acted = False
+        if has_scroll:
+            acted = bool(runtime.scroll_in_place(640, 360, dy=dy, steps=3))
+        if not acted and has_click:
+            click_hud(runtime, btn_xy[0], btn_xy[1], post_delay=0.06)
+            click_hud(runtime, btn_xy[0], btn_xy[1], post_delay=0.06)
+            acted = True
+        if not acted:
+            break
+        if callable(getattr(runtime, "sleep", None)):
+            runtime.sleep(0.08)
+        frame = runtime.capture()
+        frac = estimate_map_zoom_fraction(frame)
+        if frac is not None and target_ok(frac):
+            return frame
+    return frame
+
+
+def _zoom_map_to_max(runtime: Any, *, clicks: int = 8) -> Frame | None:
+    """放大地图至最大平面倍率（兼容旧调用签名，内部走快速滚轮+缩放条确认）。"""
+    return _seek_map_zoom(runtime, to_max=True, max_steps=max(6, int(clicks)))
 
 
 def locate_player_on_map_closed_loop(
@@ -1494,13 +1548,12 @@ def locate_player_on_map_closed_loop(
     settle_s: float = POST_PAN_SETTLE_S,
     zoom_max_after_found: bool = False,
 ) -> MapPlayerLocateSummary:
-    """Open (if needed) and closed-loop pan the M-map until the player is located.
-
-    Returns a ``MapPlayerLocateSummary`` describing the final detection, pan step
-    count, elapsed time, and whether a map boundary was reached.
+    """对齐 BPP TwoStageMapLocalizer 的两段式快速 M 图定位：
+    1. 先缩到最小倍率（全岛视野），0~2 步迅速找到铭牌并居中（带单轴反向阻尼与边界钳制，绝不乒乓死循环）；
+    2. 再放大到最大平面倍率微调居中（最多 5 步），并复核结果。
     """
     t0 = time.monotonic()
-    max_steps = max(1, int(max_steps))
+    max_steps = max(1, min(16, int(max_steps)))
     ocr_reader = _make_runtime_ocr_reader(runtime) if (enable_ocr or bool(target_name)) else None
     hs = clamp_hs(horizontal_scale_of(runtime))
 
@@ -1519,12 +1572,26 @@ def locate_player_on_map_closed_loop(
                     frame=frame0,
                 )
 
+    # Stage 1: 先缩到最小倍率（全岛视野），彻底消除默认倍率下盲扫 18~28 步的耗时与丢失。
+    if zoom_max_after_found:
+        _seek_map_zoom(runtime, to_max=False, max_steps=8)
+
     stalled: dict[str, bool] = {}
     stall_hits: dict[str, int] = {}
     last_dir: str | None = None
+    last_hold_ms: int = 0
+    last_x_dir: str | None = None
+    last_y_dir: str | None = None
+    damping_x: float = 1.0
+    damping_y: float = 1.0
     not_found_step = 0
     pan_steps = 0
     reached_boundary = False
+    prev_frame: Frame | None = None
+    prev_was_in_view = False
+    prev_anchor_norm: tuple[float, float] | None = None
+    anchor_stagnant = 0
+    confirmed_in_view_once = False
     last_frame: Frame | None = None
     last_result: MapPlayerLocateFrameResult | None = None
     zoomed_to_max = False
@@ -1550,59 +1617,136 @@ def locate_player_on_map_closed_loop(
                 )
 
             frame = runtime.capture()
+            # 复用上一帧与当前帧计算 MAD 判定边界停滞，省去每步多截一次图。
+            if prev_frame is not None and last_dir is not None:
+                mad = _safe_map_mad(prev_frame, frame)
+                if mad < STALL_MAD_THRESHOLD:
+                    stall_hits[last_dir] = stall_hits.get(last_dir, 0) + 1
+                    if stall_hits[last_dir] >= 2 or last_hold_ms >= 150:
+                        stalled[last_dir] = True
+                        reached_boundary = True
+                else:
+                    stall_hits[last_dir] = 0
+                    stalled[last_dir] = False
+                    opp = _OPPOSITE_DIR.get(last_dir)
+                    if opp is not None:
+                        stall_hits[opp] = 0
+                        stalled[opp] = False
+
             last_frame = frame
             hs = clamp_hs(horizontal_scale_of(runtime))
+            # 首次确认玩家后微调阶段跳过冗余 OCR（将 26~53 次 OCR 降为 0~1 次）。
+            active_ocr = None if confirmed_in_view_once else ocr_reader
             result = locate_map_player(
                 frame,
                 target_name=target_name,
-                ocr_reader=ocr_reader,
+                ocr_reader=active_ocr,
                 horizontal_scale=hs,
             )
             last_result = result
-            if zoomed_to_max and result.state == MapPlayerLocateState.IN_VIEW and result.primary is not None:
+            if result.state == MapPlayerLocateState.IN_VIEW and result.primary is not None:
+                confirmed_in_view_once = True
                 fw_r, fh_r = float(max(1, result.frame_width)), float(max(1, result.frame_height))
-                err_r = math.hypot(
-                    result.primary.player_pos[0] / fw_r - TARGET_CENTER_X,
-                    result.primary.player_pos[1] / fh_r - TARGET_CENTER_Y,
-                )
-                if best_zoomed_hit is None or err_r < best_zoomed_hit[0]:
-                    best_zoomed_hit = (err_r, frame, result)
+                cur_nx = result.primary.player_pos[0] / fw_r
+                cur_ny = result.primary.player_pos[1] / fh_r
+                if prev_anchor_norm is not None and (
+                    abs(cur_nx - prev_anchor_norm[0]) < 0.015 and abs(cur_ny - prev_anchor_norm[1]) < 0.015
+                ):
+                    anchor_stagnant += 1
+                    if anchor_stagnant >= 2 and last_dir is not None:
+                        stalled[last_dir] = True
+                        reached_boundary = True
+                        anchor_stagnant = 0
+                else:
+                    anchor_stagnant = 0
+                prev_anchor_norm = (cur_nx, cur_ny)
+
+                if zoomed_to_max:
+                    err_r = math.hypot(cur_nx - TARGET_CENTER_X, cur_ny - TARGET_CENTER_Y)
+                    if best_zoomed_hit is None or err_r < best_zoomed_hit[0]:
+                        best_zoomed_hit = (err_r, frame, result)
+            else:
+                prev_anchor_norm = None
+                anchor_stagnant = 0
 
             if result.state == MapPlayerLocateState.NOT_FOUND:
                 not_found_step += 1
             else:
                 not_found_step = 0
 
-            direction, hold_ms, reason = plan_pan_direction(
-                result,
-                stalled=stalled,
-                last_dir=last_dir,
-                not_found_step=max(0, not_found_step - 1),
-                zoomed_max=zoomed_to_max,
-            )
-            if zoomed_to_max and direction is not None and last_dir is not None and direction == _OPPOSITE_DIR.get(last_dir):
-                axis_reversals += 1
-                if axis_reversals >= 2 and result.state == MapPlayerLocateState.IN_VIEW and result.primary is not None:
+            # 若上一步还在视野内、刚推一步就丢失，则小幅回退半步而不是 377ms 盲扫反拉！
+            if (
+                result.state == MapPlayerLocateState.NOT_FOUND
+                and prev_was_in_view
+                and last_dir is not None
+                and not_found_step == 1
+            ):
+                opp = _OPPOSITE_DIR.get(last_dir)
+                if opp is not None and not stalled.get(opp, False):
+                    direction = opp
+                    hold_ms = max(45, int(round(last_hold_ms * 0.55)))
+                    reason = "recover_overshoot"
+                else:
+                    direction, hold_ms, reason = plan_pan_direction(
+                        result, stalled=stalled, last_dir=last_dir,
+                        not_found_step=max(0, not_found_step - 1), zoomed_max=zoomed_to_max,
+                    )
+            else:
+                direction, hold_ms, reason = plan_pan_direction(
+                    result,
+                    stalled=stalled,
+                    last_dir=last_dir,
+                    not_found_step=max(0, not_found_step - 1),
+                    zoomed_max=zoomed_to_max,
+                )
+
+            # 双阶段单轴反向阻尼（对齐 BPP dampingX / dampingY），彻底消灭 W/S 乒乓死循环。
+            if direction in ("east", "west"):
+                if last_x_dir is not None and direction != last_x_dir:
+                    damping_x = max(0.25, damping_x * 0.5)
+                    axis_reversals += 1
+                last_x_dir = direction
+                hold_ms = max(35, int(round(hold_ms * damping_x)))
+            elif direction in ("north", "south"):
+                if last_y_dir is not None and direction != last_y_dir:
+                    damping_y = max(0.25, damping_y * 0.5)
+                    axis_reversals += 1
+                last_y_dir = direction
+                hold_ms = max(35, int(round(hold_ms * damping_y)))
+
+            if (
+                axis_reversals >= 2
+                and result.state == MapPlayerLocateState.IN_VIEW
+                and result.primary is not None
+            ):
+                fw_r, fh_r = float(max(1, result.frame_width)), float(max(1, result.frame_height))
+                cnx = result.primary.player_pos[0] / fw_r
+                cny = result.primary.player_pos[1] / fh_r
+                if 0.28 <= cnx <= 0.72 and 0.22 <= cny <= 0.58:
                     direction, hold_ms, reason = None, 0, "centered_damped"
 
-            eff_limit = (zoom_step_start + 4) if zoom_step_start is not None else max_steps
+            eff_limit = (zoom_step_start + 5) if zoom_step_start is not None else max_steps
             if direction is None or step >= eff_limit:
                 succeeded = result.state == MapPlayerLocateState.IN_VIEW and result.primary is not None
-                # 先在宽视野下找到并居中玩家，再放大至最大平面倍率做二次微调，彻底避开曲面畸变！
                 if (
                     succeeded
                     and zoom_max_after_found
                     and not zoomed_to_max
-                    and callable(getattr(runtime, "click", None))
                 ):
                     zoomed_to_max = True
                     zoom_step_start = step + 1
                     axis_reversals = 0
+                    damping_x = 1.0
+                    damping_y = 1.0
+                    last_x_dir = None
+                    last_y_dir = None
                     stalled.clear()
                     stall_hits.clear()
                     last_dir = None
-                    runtime.log("[map_player_locator] 已找到并居中角色，正在放大地图至最大倍率以消除球面曲面影响…")
-                    z_fr = _zoom_map_to_max(runtime, clicks=8)
+                    prev_frame = None
+                    prev_was_in_view = False
+                    runtime.log("[map_player_locator] 最小视野已居中角色，正在滚轮放大至最大平面倍率…")
+                    z_fr = _seek_map_zoom(runtime, to_max=True, max_steps=8)
                     if z_fr is not None:
                         last_frame = z_fr
                     continue
@@ -1625,7 +1769,7 @@ def locate_player_on_map_closed_loop(
                     )
                     msg = (
                         f"Located player at 1280x720={norm_pos}, heading={heading}, "
-                        f"reason={reason}, steps={pan_steps}."
+                        f"reason={reason}, steps={pan_steps}, elapsed={time.monotonic() - t0:.2f}s."
                     )
                 else:
                     msg = f"Player not centered (state={result.state.value}, reason={reason}, steps={pan_steps})."
@@ -1647,29 +1791,14 @@ def locate_player_on_map_closed_loop(
                 f"[map_player_locator] step={step + 1}/{max_steps} state={result.state.value} "
                 f"pan={direction}({key_label}) hold={hold_ms}ms reason={reason}"
             )
+            prev_frame = frame
+            prev_was_in_view = (result.state == MapPlayerLocateState.IN_VIEW)
             _pan_map(runtime, direction, hold_ms, horizontal_scale=hs)
             pan_steps += 1
             last_dir = direction
+            last_hold_ms = hold_ms
             if settle_s > 0.0:
                 runtime.sleep(settle_s)
-
-            after_frame = runtime.capture()
-            mad = _safe_map_mad(frame, after_frame)
-            if mad < STALL_MAD_THRESHOLD:
-                stall_hits[direction] = stall_hits.get(direction, 0) + 1
-                if stall_hits[direction] >= 2 or hold_ms >= 180:
-                    stalled[direction] = True
-                    reached_boundary = True
-                    runtime.log(
-                        f"[map_player_locator] boundary stall on {direction} (MAD={mad:.2f})"
-                    )
-            else:
-                stall_hits[direction] = 0
-                stalled[direction] = False
-                opp = _OPPOSITE_DIR.get(direction)
-                if opp is not None:
-                    stall_hits[opp] = 0
-                    stalled[opp] = False
 
         # Defensive fallback (loop always returns above).
         final_det = last_result.primary if last_result is not None else None
