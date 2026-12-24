@@ -245,7 +245,7 @@ export function MapReviewToolbarButton() {
                         'island_map_init',
                         'PR1 实机地图扫描',
                         'MaaPetit_IslandMapInit',
-                        { export_diagnostic: true },
+                        { map_source: 'flat', export_diagnostic: true },
                         'cache_scan_fusion',
                       )
                     }
