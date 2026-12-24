@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 from pathlib import Path
+import re
 import sys
 from typing import Any
 
@@ -18,6 +20,27 @@ from .game_cache_map import (
     render_snapshot_cache_image,
 )
 from .map_player_locator_fusion import extract_coast_dock_landmarks
+
+
+def _imread_unicode(path: Path) -> np.ndarray[Any, Any] | None:
+    try:
+        buf = np.fromfile(str(path), dtype=np.uint8)
+        if buf.size == 0:
+            return None
+        return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    except Exception:
+        return None
+
+
+def _imwrite_unicode(path: Path, img: np.ndarray[Any, Any]) -> bool:
+    try:
+        ok, buf = cv2.imencode(".png", img)
+        if not ok:
+            return False
+        buf.tofile(str(path))
+        return True
+    except Exception:
+        return False
 
 
 def _encode_png_data_url(bgr: np.ndarray[Any, Any], max_dim: int = 1200) -> str:
@@ -59,6 +82,47 @@ def _find_latest_island_pano(data_dir: Path | None) -> tuple[Path | None, dict[s
     return latest, meta
 
 
+def _find_latest_locate_result(data_dir: Path | None) -> dict[str, Any] | None:
+    msg_dirs = []
+    if data_dir is not None:
+        msg_dirs.append(data_dir / "debug" / "messages")
+    msg_dirs.append(Path.cwd() / "debug" / "messages")
+    log_files: list[Path] = []
+    for d in msg_dirs:
+        if d.is_dir():
+            log_files.extend(d.glob("*.log"))
+    if not log_files:
+        return None
+    log_files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    cell_re = re.compile(r"单格=\((\d+),\s*(\d+)\)")
+    yaw_re = re.compile(r"朝向=([0-9.\-]+)")
+    conf_re = re.compile(r"置信度=([0-9.]+)")
+    world_re = re.compile(r"世界坐标\(x,y,z\)=\(([^)]+)\)")
+    for lf in log_files[:5]:
+        try:
+            lines = lf.read_text(encoding="utf-8", errors="replace").splitlines()
+        except Exception:
+            continue
+        for line in reversed(lines):
+            if "[map_player_locate]" in line and "定位成功" in line:
+                m_cell = cell_re.search(line)
+                if not m_cell:
+                    continue
+                col, row = int(m_cell.group(1)), int(m_cell.group(2))
+                m_yaw = yaw_re.search(line)
+                m_conf = conf_re.search(line)
+                m_world = world_re.search(line)
+                return {
+                    "col": col,
+                    "row": row,
+                    "yaw_deg": float(m_yaw.group(1)) if m_yaw else None,
+                    "confidence": float(m_conf.group(1)) if m_conf else None,
+                    "world_xyz": m_world.group(1) if m_world else None,
+                    "log_file": lf.name,
+                }
+    return None
+
+
 def _snapshot_metrics(snap: Any, cache_set: Any) -> dict[str, Any]:
     rows, cols = snap.shape
     return {
@@ -91,7 +155,7 @@ def _snapshot_metrics(snap: Any, cache_set: Any) -> dict[str, Any]:
 def _save_out(out_dir: Path, name: str, img: np.ndarray[Any, Any] | None, payload: dict[str, Any]) -> str:
     out_dir.mkdir(parents=True, exist_ok=True)
     if img is not None:
-        cv2.imwrite(str(out_dir / f"{name}.png"), img)
+        _imwrite_unicode(out_dir / f"{name}.png", img)
     (out_dir / f"{name}.json").write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
     return str(out_dir / f"{name}.png")
 
@@ -116,23 +180,32 @@ def run_probe(mode: str, out_dir: Path, data_dir: Path | None) -> dict[str, Any]
         }
 
     if mode == "cache_scan_fusion":
-        snap, cache_set = load_terrain_snapshot_from_cache()
+        snap, _cache_set = load_terrain_snapshot_from_cache()
         pano_path, meta = _find_latest_island_pano(data_dir)
         scan_bundle = None
         if pano_path is not None:
-            pano_bgr = cv2.imread(str(pano_path))
+            pano_bgr = _imread_unicode(pano_path)
             if pano_bgr is not None:
                 h, w = pano_bgr.shape[:2]
                 rows, cols = snap.shape
-                tile_px = float(meta.get("tile_px") or max(w / max(cols / 16.0, 1.0), 16.0))
-                cg = ChunkGrid(origin_x=0.0, origin_y=0.0, step_x=tile_px, step_y=tile_px)
+                n_chunks_x = max(1, int(round(cols / 16.0)))
+                n_chunks_y = max(1, int(round(rows / 16.0)))
+                chunk_w = float(w) / float(n_chunks_x)
+                chunk_h = float(h) / float(n_chunks_y)
+                cg = ChunkGrid(
+                    x_lines=tuple(float(i) * chunk_w for i in range(n_chunks_x + 1)),
+                    y_lines=tuple(float(i) * chunk_h for i in range(n_chunks_y + 1)),
+                    chunk_width_px=chunk_w,
+                    chunk_height_px=chunk_h,
+                    chunk_size=16,
+                )
                 scan_bundle = FlatMapBundle(pano_bgr, cg, cell_meters=0.6)
         views = build_fused_map_views(snap, scan_bundle, cell_px=6)
         cache_img = views.get_view("cache").image
         scan_img = views.get_view("scan").image
-        if scan_bundle is not None and cache_img.shape[:2] != scan_img.shape[:2]:
+        if scan_bundle is not None:
             resized_cache = cv2.resize(cache_img, (scan_img.shape[1], scan_img.shape[0]), interpolation=cv2.INTER_NEAREST)
-            blended = cv2.addWeighted(scan_img, 0.62, resized_cache, 0.38, 0.0)
+            blended = cv2.addWeighted(scan_img, 0.65, resized_cache, 0.35, 0.0)
         else:
             blended = cache_img
         align = views.alignment
@@ -151,8 +224,8 @@ def run_probe(mode: str, out_dir: Path, data_dir: Path | None) -> dict[str, Any]
             "ok": True,
             "mode": mode,
             "summary": (
-                f"融合完成：视图 {views.available_views()}，配准模式={metrics['alignment_mode'] or '仅缓存'}"
-                + (f"，IoU={metrics['anchor_iou']}" if metrics["anchor_iou"] is not None else "（尚未发现历史扫图，已渲染缓存视图）")
+                f"融合完成：视图 {views.available_views()}，配准模式={metrics['alignment_mode'] or '已加载扫图'}"
+                + (f"，IoU={metrics['anchor_iou']}" if metrics["anchor_iou"] is not None else "")
             ),
             "metrics": metrics,
             "imageDataUrl": _encode_png_data_url(blended),
@@ -163,12 +236,12 @@ def run_probe(mode: str, out_dir: Path, data_dir: Path | None) -> dict[str, Any]
     if mode == "map_scan":
         pano_path, meta = _find_latest_island_pano(data_dir)
         if pano_path is not None:
-            src_img = cv2.imread(str(pano_path))
+            src_img = _imread_unicode(pano_path)
             source_label = str(pano_path)
         else:
             snap, _ = load_terrain_snapshot_from_cache()
             src_img, _ = render_snapshot_cache_image(snap, cell_px=6)
-            source_label = "fallback:cache_preview (未找到历史扫图 pano.png)"
+            source_label = "fallback:cache_preview (未找到历史扫图 pano_rect.png)"
         if src_img is None:
             return {"ok": False, "mode": mode, "summary": "无法读取扫图图像", "metrics": {}}
         grad = extract_gradient_features(src_img)
@@ -200,12 +273,27 @@ def run_probe(mode: str, out_dir: Path, data_dir: Path | None) -> dict[str, Any]
         vis = img.copy()
         for lm in landmarks:
             px, py = int(round(lm.col * 6)), int(round(lm.row * 6))
-            cv2.circle(vis, (px, py), 10, (0, 255, 255), 2)
-            cv2.circle(vis, (px, py), 3, (0, 0, 255), -1)
-            cv2.putText(vis, lm.name, (px + 12, py + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
-            cv2.putText(vis, lm.name, (px + 12, py + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 220, 255), 1, cv2.LINE_AA)
+            cv2.circle(vis, (px, py), 8, (0, 255, 255), 2)
+            cv2.putText(vis, lm.name, (px + 10, py + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 220, 255), 1, cv2.LINE_AA)
+
+        last_loc = _find_latest_locate_result(data_dir)
+        if last_loc is not None:
+            ppx = int(round(last_loc["col"] * 6))
+            ppy = int(round(last_loc["row"] * 6))
+            cv2.circle(vis, (ppx, ppy), 16, (0, 0, 255), 3)
+            cv2.circle(vis, (ppx, ppy), 5, (255, 255, 255), -1)
+            if last_loc.get("yaw_deg") is not None:
+                rad = math.radians(float(last_loc["yaw_deg"]))
+                ex = int(round(ppx + math.sin(rad) * 32))
+                ey = int(round(ppy - math.cos(rad) * 32))
+                cv2.arrowedLine(vis, (ppx, ppy), (ex, ey), (0, 80, 255), 3, tipLength=0.35)
+            label = f"PLAYER ({last_loc['col']},{last_loc['row']})"
+            cv2.putText(vis, label, (max(8, ppx - 70), max(24, ppy - 22)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(vis, label, (max(8, ppx - 70), max(24, ppy - 22)), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (80, 120, 255), 2, cv2.LINE_AA)
+
         metrics = {
             "grid_shape": f"{snap.shape[1]}x{snap.shape[0]}",
+            "latest_live_locate": last_loc,
             "landmark_count": len(landmarks),
             "landmarks": [
                 {"name": lm.name, "col": round(lm.col, 1), "row": round(lm.row, 1)}
@@ -214,10 +302,15 @@ def run_probe(mode: str, out_dir: Path, data_dir: Path | None) -> dict[str, Any]
             "uid": str(getattr(cache_set, "uid", "")),
         }
         out_path = _save_out(out_dir, "review_map_localization", vis, metrics)
+        loc_text = (
+            f"最新实机定位：格点=({last_loc['col']}, {last_loc['row']})，朝向={last_loc['yaw_deg']}°，置信度={last_loc['confidence']}"
+            if last_loc
+            else "尚未检测到实机定位记录，仅显示地标锚点"
+        )
         return {
             "ok": True,
             "mode": mode,
-            "summary": f"定位地标锚点检验完成：自动提取 {len(landmarks)} 个海岸/码头固定锚点（{', '.join(lm.name for lm in landmarks)}）",
+            "summary": f"{loc_text}（地标 {len(landmarks)} 个）",
             "metrics": metrics,
             "imageDataUrl": _encode_png_data_url(vis),
             "outputPath": out_path,

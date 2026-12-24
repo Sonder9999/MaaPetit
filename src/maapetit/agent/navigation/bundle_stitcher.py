@@ -645,16 +645,51 @@ def stitch_serpentine_rows(
             verified[i].add(j)
             verified[j].add(i)
 
-    seen = {0}
-    stack = [0]
-    while stack:
-        cur = stack.pop()
-        for nb in verified[cur]:
-            if nb not in seen:
-                seen.add(nb)
-                stack.append(nb)
-    if len(seen) != active:
-        raise ValueError(f"Only {len(seen)}/{active} map tiles have a verified alignment path.")
+    # 寻找最大验证连通分量：允许极少数纯海面边角瓦片（<=10%）失联并剔除，避免 204/205 因单块纯海角崩盘
+    visited_all: set[int] = set()
+    best_comp: set[int] = set()
+    for start in range(active):
+        if start in visited_all:
+            continue
+        comp = {start}
+        stack = [start]
+        while stack:
+            cur = stack.pop()
+            for nb in verified[cur]:
+                if nb not in comp:
+                    comp.add(nb)
+                    stack.append(nb)
+        visited_all.update(comp)
+        if len(comp) > len(best_comp):
+            best_comp = comp
+
+    min_required = max(2, int(round(active * 0.90))) if active >= 4 else active
+    if len(best_comp) < min_required:
+        raise ValueError(f"Only {len(best_comp)}/{active} map tiles have a verified alignment path.")
+
+    dropped_unverified = active - len(best_comp)
+    if dropped_unverified > 0:
+        kept_ids = sorted(best_comp)
+        old_to_new = {old: new for new, old in enumerate(kept_ids)}
+        images = [images[i] for i in kept_ids]
+        positions = positions[kept_ids]
+        row_ids = [[old_to_new[i] for i in row if i in old_to_new] for row in row_ids]
+        row_ids = [row for row in row_ids if row]
+        remapped_edges: list[tuple[int, int, float, float, float]] = []
+        remapped_links: list[str] = []
+        remapped_scores: list[float] = []
+        remapped_res: list[float] = []
+        for e, link, sc, res in zip(edges, links, scores, residuals):
+            if e[0] in old_to_new and e[1] in old_to_new:
+                remapped_edges.append((old_to_new[e[0]], old_to_new[e[1]], e[2], e[3], e[4]))
+                remapped_links.append(link)
+                remapped_scores.append(sc)
+                remapped_res.append(float(res))
+        edges = remapped_edges
+        links = remapped_links
+        scores = remapped_scores
+        residuals = np.asarray(remapped_res, dtype=np.float64)
+        active = len(kept_ids)
 
     origins = [(int(round(positions[k, 0])), int(round(positions[k, 1]))) for k in range(active)]
     min_ox = min(o[0] for o in origins)
@@ -704,8 +739,10 @@ def stitch_serpentine_rows(
         "excluded_ocean_fringe_tiles": [int(v) for v in excluded],
         "row_ids": [list(r) for r in row_ids],
         "origins": [list(o) for o in origins],
-        "verified_tiles": len(seen),
-        "stitch_warning": "",
+        "verified_tiles": len(best_comp),
+        "stitch_warning": (
+            f"dropped {dropped_unverified} isolated unverified tile(s)" if dropped_unverified > 0 else ""
+        ),
         "horizontal_score_p50": round(median([scores[e] for e, l in enumerate(links) if l == "horizontal"]), 3),
         "vertical_score_p50": round(median([scores[e] for e, l in enumerate(links) if l == "turn"]), 3),
     }
