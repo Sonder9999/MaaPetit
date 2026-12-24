@@ -649,6 +649,43 @@ class PoseEstimator2D:
         self._refresh_xyz()
         return self.snapshot()
 
+    def apply_sync_result(
+        self,
+        sync_result: Any,
+        *,
+        allow_online_cal: bool = True,
+        now_sec: float | None = None,
+        preserve_camera_yaw: bool = False,
+    ) -> PoseEstimate | None:
+        """将 ``UnifiedMapPositionSync`` 输出的 ``MapSyncResult`` 写入融合位姿状态。"""
+        if not getattr(sync_result, "succeeded", False):
+            return None
+        pano_xy = getattr(sync_result, "pano_xy", None)
+        if pano_xy is None or len(pano_xy) != 2:
+            return None
+        raw_yaw = getattr(sync_result, "yaw_deg", None)
+        yaw_val = self.yaw_deg if raw_yaw is None else float(raw_yaw)
+        est = self.apply_map_anchor(
+            float(pano_xy[0]),
+            float(pano_xy[1]),
+            yaw_val,
+            allow_online_cal=allow_online_cal,
+            now_sec=now_sec,
+            yaw_known=bool(getattr(sync_result, "yaw_known", raw_yaw is not None)),
+            preserve_camera_yaw=preserve_camera_yaw,
+            calibration_mode=str(getattr(sync_result, "source", "") or ""),
+        )
+        if getattr(sync_result, "z_m", None) is not None and self.z is None:
+            self.z = float(sync_result.z_m)
+            self.z_source = str(getattr(sync_result, "source", "map_sync"))
+        if getattr(sync_result, "elevation_tier", None) is not None and self.elevation_tier is None:
+            self.elevation_tier = int(sync_result.elevation_tier)
+        if getattr(sync_result, "cell_xy", None) is not None and self.grid_cell is None:
+            cx, cy = sync_result.cell_xy
+            self.grid_cell = (int(round(float(cx))), int(round(float(cy))))
+        _ = est
+        return self.snapshot()
+
     def mark_tree_completed(self) -> int:
         self.trees_since_anchor += 1
         return self.trees_since_anchor
