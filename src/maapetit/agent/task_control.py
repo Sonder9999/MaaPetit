@@ -14,6 +14,7 @@ from weakref import WeakSet
 
 from maapetit.agent.img_types import Frame
 from maapetit.agent.client_config import node_action_params
+from maapetit.agent.navigation.input_lease import InputOwnershipRegistry
 from maapetit.agent.navigation.models import GameWindowClosed, NavigationError
 from maapetit.agent.game_view import GameFrameSizeError, GameViewport, display_profile, parse_game_frame
 from maapetit.agent.message_log import write_message
@@ -175,6 +176,7 @@ class ForegroundSession:
         self._controller = None
         self._adapter: _WindowAdapter | ForegroundInput | None = None
         self._inputs: WeakSet[_Releasable] = WeakSet()
+        self._input_registry: InputOwnershipRegistry | None = None
         self._pause_lock = threading.Lock()
         self._lifecycle: _SessionLifecycle = _SessionIdle()
         self._paused_seconds: float = 0.0
@@ -224,12 +226,33 @@ class ForegroundSession:
     def bind_context(self, context) -> None:
         self.context = context
 
+    @property
+    def input_registry(self) -> InputOwnershipRegistry:
+        """Session-scoped input ownership ledger shared by OwnedInputSession callers."""
+        if self._input_registry is None:
+            self._input_registry = InputOwnershipRegistry()
+        return self._input_registry
+
     def release_inputs(self) -> None:
         for inputs in list(self._inputs):
-            inputs.release()
+            try:
+                inputs.release()
+            except Exception:
+                traceback.print_exc()
+        if self._input_registry is not None:
+            try:
+                self._input_registry.release_all()
+            except Exception:
+                traceback.print_exc()
 
     def end_node_scope(self) -> None:
         """Release per-callback proxies while preserving pause accounting across nodes."""
+        if self._input_registry is not None:
+            try:
+                self._input_registry.release_all()
+            except Exception:
+                traceback.print_exc()
+            self._input_registry = None
         self._inputs.clear()
         self._allow_background = False
         self._stop_cache = None
