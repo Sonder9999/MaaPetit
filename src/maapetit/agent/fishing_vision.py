@@ -3312,3 +3312,110 @@ def ensure_fishing_rod_equipped(
 
     runtime.log("未能自动切换为钓竿，请确认工具轮盘中已有钓竿或手动切出钓竿后重试。")
     return False
+
+
+class TensionLevel(str):
+    """Tension classification levels for dusk/night R-channel fishing line ridge detection."""
+
+    NONE = "none"
+    SAFE = "safe"
+    YELLOW_CAUTION = "yellow_caution"
+    RED_DANGER = "red_danger"
+
+
+@dataclass(frozen=True, slots=True)
+class TensionRidgeResult:
+    """Result of dusk/night R-channel fishing line ridge detection."""
+
+    detected: bool
+    level: str
+    support: int
+    peak_r: float
+    rg_diff: float
+    gb_diff: float
+    line_xyxy: tuple[int, int, int, int] | None = None
+
+
+def _build_r_ridge_mask(r_chan: np.ndarray[Any, Any], scale: float) -> np.ndarray[Any, Any]:
+    klen = max(5, int(round(15.0 * scale)) | 1)
+    k_vert = cv2.getStructuringElement(cv2.MORPH_RECT, (1, klen))
+    k_horiz = cv2.getStructuringElement(cv2.MORPH_RECT, (klen, 1))
+    top_v = cv2.morphologyEx(r_chan, cv2.MORPH_TOPHAT, k_vert)
+    top_h = cv2.morphologyEx(r_chan, cv2.MORPH_TOPHAT, k_horiz)
+    ridge = cv2.max(top_v, top_h)
+    bright_r = (r_chan >= 184).astype(np.uint8) * 255
+    ridge_bin = (ridge >= 21).astype(np.uint8) * 255
+    return cv2.bitwise_and(bright_r, ridge_bin)
+
+
+def _score_hough_line_96(
+    bgr: np.ndarray[Any, Any],
+    r_chan: np.ndarray[Any, Any],
+    seg: tuple[int, int, int, int],
+    flank_px: int,
+) -> TensionRidgeResult | None:
+    x1, y1, x2, y2 = seg
+    dx, dy = float(x2 - x1), float(y2 - y1)
+    length = math.hypot(dx, dy)
+    if length < 16.0:
+        return None
+    nx, ny = -dy / length, dx / length
+    h, w = r_chan.shape[:2]
+    ts = np.linspace(0.0, 1.0, 96, dtype=np.float32)
+    xs = np.clip(np.round(x1 + dx * ts).astype(np.int32), 0, w - 1)
+    ys = np.clip(np.round(y1 + dy * ts).astype(np.int32), 0, h - 1)
+    lx = np.clip(np.round(xs + nx * flank_px).astype(np.int32), 0, w - 1)
+    ly = np.clip(np.round(ys + ny * flank_px).astype(np.int32), 0, h - 1)
+    rx = np.clip(np.round(xs - nx * flank_px).astype(np.int32), 0, w - 1)
+    ry = np.clip(np.round(ys - ny * flank_px).astype(np.int32), 0, h - 1)
+    center_r = r_chan[ys, xs].astype(np.float32)
+    flank_l = r_chan[ly, lx].astype(np.float32)
+    flank_r = r_chan[ry, rx].astype(np.float32)
+    valid = (center_r >= 185.0) & ((center_r - flank_l) >= 18.0) & ((center_r - flank_r) >= 18.0)
+    support = int(np.count_nonzero(valid))
+    if support < 62:
+        return None
+    pts = bgr[ys[valid], xs[valid]].astype(np.float32)
+    b_med, g_med, r_med = float(np.median(pts[:, 0])), float(np.median(pts[:, 1])), float(np.median(pts[:, 2]))
+    rg, gb = r_med - g_med, g_med - b_med
+    level = _classify_ridge_color(rg, gb)
+    return TensionRidgeResult(True, level, support, r_med, rg, gb, seg)
+
+
+def _classify_ridge_color(rg_diff: float, gb_diff: float) -> str:
+    if rg_diff >= 95.0 or (rg_diff >= 55.0 and gb_diff < 25.0):
+        return TensionLevel.RED_DANGER
+    if gb_diff >= 42.0:
+        return TensionLevel.YELLOW_CAUTION
+    return TensionLevel.SAFE
+
+
+def detect_dusk_r_channel_tension(
+    frame_bgr: np.ndarray[Any, Any] | None,
+    *,
+    roi: tuple[int, int, int, int] | None = None,
+) -> TensionRidgeResult:
+    """Detect high-tension fishing line in dusk/night scenes via R-channel tophat ridge + 96-station verification."""
+    if frame_bgr is None or frame_bgr.ndim != 3 or frame_bgr.size == 0:
+        return TensionRidgeResult(False, TensionLevel.NONE, 0, 0.0, 0.0, 0.0, None)
+    fh, fw = frame_bgr.shape[:2]
+    x0, y0, x1, y1 = roi if roi is not None else (0, 0, fw, fh)
+    crop = frame_bgr[max(0, y0) : min(fh, y1), max(0, x0) : min(fw, x1)]
+    if crop.size == 0:
+        return TensionRidgeResult(False, TensionLevel.NONE, 0, 0.0, 0.0, 0.0, None)
+    scale = max(0.5, crop.shape[0] / 1080.0)
+    r_chan = crop[:, :, 2]
+    mask = _build_r_ridge_mask(r_chan, scale)
+    half = cv2.resize(mask, (max(1, mask.shape[1] // 2), max(1, mask.shape[0] // 2)), interpolation=cv2.INTER_NEAREST)
+    min_len = max(16.0, 48.0 * scale)
+    lines: Any = cv2.HoughLinesP(half, 1.0, math.pi / 180.0, threshold=28, minLineLength=min_len, maxLineGap=max(6.0, 14.0 * scale))
+    if lines is None or len(lines) == 0:
+        return TensionRidgeResult(False, TensionLevel.NONE, 0, 0.0, 0.0, 0.0, None)
+    flank_px = max(3, int(round(6.0 * scale)))
+    best: TensionRidgeResult | None = None
+    for raw in lines[:48]:
+        sx1, sy1, sx2, sy2 = (int(raw[0][0]) * 2, int(raw[0][1]) * 2, int(raw[0][2]) * 2, int(raw[0][3]) * 2)
+        cand = _score_hough_line_96(crop, r_chan, (sx1, sy1, sx2, sy2), flank_px)
+        if cand is not None and (best is None or cand.support > best.support):
+            best = cand
+    return best if best is not None else TensionRidgeResult(False, TensionLevel.NONE, 0, 0.0, 0.0, 0.0, None)

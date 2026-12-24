@@ -3039,3 +3039,22 @@ class CoastalFishingAction(CustomAction):
 
         runtime.log(_summary("结束", stats_tracker))
         return True
+
+
+def build_coastal_tour_snapshot(
+    snapshot,
+    start_col: int,
+    start_row: int,
+    *,
+    clockwise: bool = True,
+    min_spacing_cells: float = 8.0,
+) -> dict[str, Any]:
+    """Build a precompiled coastal patrol tour snapshot dict using Nav V2 CoastPatrolPlanner."""
+    from ..coastal.coast_patrol import CoastPatrolPlanner
+    from ..fishing_patrol import build_patrol_tour_snapshot
+    from ..navigation.nav_core_types import CellId
+
+    planner = CoastPatrolPlanner(min_spacing_cells=min_spacing_cells)
+    plan = planner.plan(snapshot, CellId(start_col, start_row, 0), clockwise=clockwise)
+    snap = build_patrol_tour_snapshot(coast_plan=plan, mode="coast")
+    return snap.to_dict()

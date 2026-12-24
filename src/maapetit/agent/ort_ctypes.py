@@ -495,14 +495,74 @@ class OrtCtypesSession:
         if self.backend_device.startswith("dml:"):
             self._fallback_model = model_bytes
             if warmup_shape:
-                try:
-                    shape = tuple(int(v) for v in warmup_shape)
-                    self._run_once(np.zeros(shape, dtype=np.float32), record=False)
-                except Exception as exc:
-                    _LOG.warning("DirectML 首次推理失败，释放会话并回退 CPU: %s", exc)
-                    self._fallback_to_cpu(exc)
+                self._warmup_dml_with_multi_gpu_fallback(model_bytes, dml_devices, adapters, warmup_shape)
 
         self._log_backend()
+
+    def _update_dml_device_label(self, adapters: list[_Adapter]) -> None:
+        if not self.backend_device.startswith("dml:"):
+            return
+        index = int(self.backend_device.split(":", 1)[1])
+        adapter = next((item for item in adapters if item.index == index), None)
+        self._device_label = f"DirectML GPU {index}"
+        if adapter is not None:
+            prefix = "虚拟/间接显示 · " if adapter.indirect_display else ""
+            self._device_label += f" - {prefix}{adapter.name}"
+
+    def _run_warmup_with_timeout(self, dummy: F32Array, timeout_s: float) -> None:
+        if timeout_s <= 0.0:
+            self._run_once(dummy, record=False)
+            return
+        err: list[BaseException] = []
+
+        def _worker() -> None:
+            try:
+                self._run_once(dummy, record=False)
+            except BaseException as exc:  # pragma: no cover - propagated below
+                err.append(exc)
+
+        t = threading.Thread(target=_worker, name="ort-dml-warmup", daemon=True)
+        t.start()
+        t.join(timeout=timeout_s)
+        if t.is_alive():
+            raise TimeoutError(f"DirectML warmup timed out after {timeout_s:.1f}s")
+        if err:
+            raise err[0]
+
+    def _warmup_dml_with_multi_gpu_fallback(
+        self,
+        model_bytes: bytes,
+        dml_devices: list[int],
+        adapters: list[_Adapter],
+        warmup_shape: tuple[int, ...],
+    ) -> None:
+        shape = tuple(int(v) for v in warmup_shape)
+        dummy = np.zeros(shape, dtype=np.float32)
+        timeout_s = _dml_warmup_timeout_sec()
+        tried: set[int] = set()
+        while self.backend_device.startswith("dml:"):
+            cur_idx = int(self.backend_device.split(":", 1)[1])
+            tried.add(cur_idx)
+            try:
+                self._run_warmup_with_timeout(dummy, timeout_s)
+                return
+            except Exception as exc:
+                remaining = [d for d in dml_devices if d not in tried]
+                if not remaining or isinstance(self._selection, ManualDevice) or _is_dml_fatal_error(exc):
+                    _LOG.warning("DirectML 首次推理失败，释放会话并回退 CPU: %s", exc)
+                    self._fallback_to_cpu(exc)
+                    return
+                _LOG.warning(
+                    "DirectML GPU %d 预热失败 (%s)，自动切换至备用 GPU 候选 %s",
+                    cur_idx,
+                    exc,
+                    remaining,
+                )
+                self._release_session()
+                self._create_session(model_bytes, dml_devices=remaining)
+                self._update_dml_device_label(adapters)
+                with _DML_LOCK:
+                    _ACTIVE_BACKENDS[self] = (self._dml_requested, self.backend_device)
 
     def _log_backend(self) -> None:
         if self.backend_device == "coreml":
@@ -1136,6 +1196,16 @@ def _dxgi_hardware_adapters() -> list[_Adapter]:
                 ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)(vtbl[2])(factory)
             except Exception:
                 pass
+
+
+def _dml_warmup_timeout_sec() -> float:
+    raw = os.environ.get("MAAPETIT_DML_WARMUP_TIMEOUT_SEC", "").strip()
+    if raw:
+        try:
+            return max(0.0, float(raw))
+        except ValueError:
+            pass
+    return 15.0
 
 
 def _dml_device_candidates(adapters: list[_Adapter] | None = None) -> list[int]:
